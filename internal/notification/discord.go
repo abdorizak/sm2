@@ -102,10 +102,13 @@ func (d *Discord) Emit(e events.Event) {
 	if !enabled {
 		return
 	}
+	// Count the event before queueing it: counted afterwards, Flush could see
+	// zero while the event was already in the queue and return too early.
+	d.pending.Add(1)
 	select {
 	case d.ch <- e:
-		d.pending.Add(1)
 	default:
+		d.pending.Add(-1)
 		d.logger.Warn().Str("app", e.App).Msg("notification queue full; dropping event")
 	}
 }
