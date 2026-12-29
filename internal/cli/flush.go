@@ -47,6 +47,9 @@ func newFlushCmd() *cobra.Command {
 				}
 				flushed++
 			}
+			if len(args) == 1 && flushed == 0 {
+				return fmt.Errorf("no logs for %q", args[0])
+			}
 			fmt.Printf("flushed %d log file(s)\n", flushed)
 			return nil
 		},

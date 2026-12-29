@@ -92,6 +92,18 @@ func tail(f *os.File) error {
 		}
 		if err == io.EOF {
 			time.Sleep(300 * time.Millisecond)
+			// Rotation and flush truncate the file in place; start over from
+			// the top instead of waiting for it to outgrow our old position.
+			pos, err := f.Seek(0, io.SeekCurrent)
+			if err != nil {
+				return err
+			}
+			if info, err := f.Stat(); err == nil && info.Size() < pos {
+				if _, err := f.Seek(0, io.SeekStart); err != nil {
+					return err
+				}
+				r.Reset(f)
+			}
 			continue
 		}
 		if err != nil {

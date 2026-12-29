@@ -2,6 +2,7 @@ package cli
 
 import (
 	"fmt"
+	"net/url"
 
 	"github.com/spf13/cobra"
 
@@ -40,6 +41,9 @@ func newNotifyDiscordCmd() *cobra.Command {
 			} else {
 				if webhook == "" {
 					return fmt.Errorf("--webhook is required (or use --disable)")
+				}
+				if u, err := url.Parse(webhook); err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") {
+					return fmt.Errorf("--webhook must be a full URL, like https://discord.com/api/webhooks/…")
 				}
 				dc.Enabled = true
 				dc.Webhook = webhook
@@ -114,7 +118,7 @@ func newNotifyStatusCmd() *cobra.Command {
 
 // maskWebhook hides the secret token, showing only a short suffix.
 func maskWebhook(url string) string {
-	if len(url) <= 12 {
+	if len(url) <= 28 {
 		return "set"
 	}
 	return url[:24] + "…" + url[len(url)-4:]

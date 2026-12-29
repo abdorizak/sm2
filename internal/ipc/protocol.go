@@ -1,6 +1,25 @@
 // Package ipc defines the JSON wire protocol between the sm2 CLI and agent.
 package ipc
 
+import (
+	"fmt"
+	"strings"
+)
+
+// CheckName reports whether name can be used for an app. Names become log file
+// names and command targets, so path separators and "all" are ruled out.
+func CheckName(name string) error {
+	switch {
+	case name == "":
+		return fmt.Errorf("app name must not be empty")
+	case name == "all":
+		return fmt.Errorf("\"all\" cannot be an app name: commands use it to mean every app")
+	case strings.ContainsAny(name, "/\x00\n"):
+		return fmt.Errorf("app name %q must not contain a slash or line break", name)
+	}
+	return nil
+}
+
 // Action names carried in a Request.
 const (
 	ActionPing       = "ping"

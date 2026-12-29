@@ -1,0 +1,28 @@
+name: test
+
+on:
+  push:
+    branches: [main, "ci/**"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        suite: [unit, cli]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+      - if: matrix.suite == 'unit'
+        run: go vet ./... && go test -race ./...
+      - if: matrix.suite == 'cli'
+        run: make test-cli

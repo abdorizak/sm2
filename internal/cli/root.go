@@ -33,6 +33,7 @@ func newRootCmd() *cobra.Command {
 			"Start an app by passing its command after the name:\n" +
 			"  sm2 start web -- npm run start\n" +
 			"  sm2 start api --restart always -- ./api",
+		Version:       version,
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		PersistentPreRun: func(cmd *cobra.Command, args []string) {
@@ -40,6 +41,7 @@ func newRootCmd() *cobra.Command {
 		},
 	}
 
+	root.SetVersionTemplate("sm2 {{.Version}}\n")
 	root.PersistentFlags().BoolVar(&noColor, "no-color", false, "disable colored output")
 	root.PersistentFlags().BoolVar(&plain, "plain", false, "plain table output (no box borders)")
 

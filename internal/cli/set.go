@@ -2,6 +2,8 @@ package cli
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -9,6 +11,7 @@ import (
 
 	"github.com/abdorizak/sm2/internal/ipc"
 	"github.com/abdorizak/sm2/internal/logrotate"
+	"github.com/abdorizak/sm2/internal/process"
 )
 
 func newSetCmd() *cobra.Command {
@@ -112,6 +115,8 @@ func setKey(key, val string) error {
 	case "logs.interval":
 		if val == "off" || val == "none" {
 			val = ""
+		} else if _, err := process.ParseCron(val); err != nil {
+			return fmt.Errorf("logs.interval: %w", err)
 		}
 		cfg.Interval = val
 		cfg.Enabled = true
@@ -160,6 +165,16 @@ func setDiskKey(key, val string) error {
 	case "disk.path":
 		if val == "default" || val == "" {
 			val = ""
+		} else {
+			// The agent runs elsewhere, so it needs an absolute path.
+			abs, err := filepath.Abs(val)
+			if err != nil {
+				return err
+			}
+			if _, err := os.Stat(abs); err != nil {
+				return fmt.Errorf("disk.path: %w", err)
+			}
+			val = abs
 		}
 		cfg.Path = val
 		cfg.Enabled = true

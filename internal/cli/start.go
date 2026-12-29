@@ -57,6 +57,14 @@ func newStartCmd() *cobra.Command {
 			"  sm2 start api --health http://127.0.0.1:8080/health -- ./api\n" +
 			"  sm2 start job --cmd \"./job && echo done\"   # --cmd for shell one-liners",
 		RunE: func(cmd *cobra.Command, args []string) error {
+			switch restart {
+			case "always", "on-failure", "never":
+			default:
+				return fmt.Errorf("invalid --restart %q (want always, on-failure or never)", restart)
+			}
+			if instances < 1 {
+				return fmt.Errorf("--instances must be at least 1")
+			}
 			if cronRestart != "" {
 				if _, err := process.ParseCron(cronRestart); err != nil {
 					return fmt.Errorf("--cron-restart: %w", err)
@@ -159,8 +167,8 @@ func newStartCmd() *cobra.Command {
 				base.HealthRetries = healthRetries
 			}
 
-			if instances < 1 {
-				instances = 1
+			if err := ipc.CheckName(target.name); err != nil {
+				return err
 			}
 			names := instanceNames(target.name, instances)
 			for i, name := range names {

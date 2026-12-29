@@ -17,6 +17,7 @@ import (
 
 	"github.com/abdorizak/sm2/internal/ipc"
 	"github.com/abdorizak/sm2/internal/paths"
+	"github.com/abdorizak/sm2/internal/process"
 )
 
 // Config is the top-level sm2 configuration document (YAML or TOML).
@@ -255,14 +256,19 @@ func Validate(c *Config) error {
 		return fmt.Errorf("no apps defined")
 	}
 	for name, ac := range c.Apps {
-		if name == "" {
-			return fmt.Errorf("app names must not be empty")
+		if err := ipc.CheckName(name); err != nil {
+			return err
 		}
 		if ac.Command == "" {
 			return fmt.Errorf("app %q: command is required", name)
 		}
 		if !validPolicies[ac.Restart.Policy] {
 			return fmt.Errorf("app %q: invalid restart policy %q (want always|on-failure|never)", name, ac.Restart.Policy)
+		}
+		if ac.CronRestart != "" {
+			if _, err := process.ParseCron(ac.CronRestart); err != nil {
+				return fmt.Errorf("app %q: cron_restart: %w", name, err)
+			}
 		}
 		if ac.Restart.MaxRetries < 0 {
 			return fmt.Errorf("app %q: max_retries must be >= 0", name)
@@ -339,6 +345,11 @@ func Validate(c *Config) error {
 	if c.Logs.MaxSize != "" {
 		if _, err := humanBytes(c.Logs.MaxSize); err != nil {
 			return fmt.Errorf("logs.max_size %q is not a valid size", c.Logs.MaxSize)
+		}
+	}
+	if c.Logs.Interval != "" {
+		if _, err := process.ParseCron(c.Logs.Interval); err != nil {
+			return fmt.Errorf("logs.interval: %w", err)
 		}
 	}
 	if c.Logs.Retain < 0 {

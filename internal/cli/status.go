@@ -32,6 +32,9 @@ func newStatusCmd() *cobra.Command {
 				return fmt.Errorf("%s", resp.Error)
 			}
 			if asJSON {
+				if resp.Apps == nil {
+					resp.Apps = []ipc.AppStatus{} // print [], not null
+				}
 				out, err := json.MarshalIndent(resp.Apps, "", "  ")
 				if err != nil {
 					return err

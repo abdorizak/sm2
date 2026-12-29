@@ -28,7 +28,7 @@ have(){ # desc  haystack  needle
 section(){ printf "\n${BOLD}» %s${OFF}\n" "$1"; }
 
 cleanup() {
-  for h in home life cron; do
+  for h in home life cron empty; do
     [ -d "$WORK/$h" ] && SM2_HOME="$WORK/$h" "$SM2" kill >/dev/null 2>&1
   done
   rm -rf "$WORK"
@@ -298,6 +298,35 @@ have "finished script stays listed after an agent restart" "$($SM2 status | grep
 if [ "$(grep -c args "$SM2_HOME/logs/hello.stdout.log")" = 1 ]; then ok "and is not run again"; else no "finished script ran again on agent restart"; fi
 for a in hello direct viash; do $SM2 delete $a >/dev/null; done
 cd - >/dev/null
+
+section "input validation"
+rejects() { # desc  needle  args...
+  local d="$1" n="$2" out; shift 2
+  if out="$($SM2 "$@" 2>&1)"; then no "$d (accepted)"; else have "$d" "$out" "$n"; fi
+}
+rejects "bad restart policy"       "invalid --restart" start v1 --restart sometimes -- sleep 5
+rejects "negative instances"       "at least 1"        start v2 -i -3 -- sleep 5
+rejects "app named all"            "every app"         start all -- sleep 5
+rejects "app name with a path"     "slash"             start ../../x -- sleep 5
+rejects "bad logs.interval"        "logs.interval"     set logs.interval nope
+rejects "missing disk.path"        "disk.path"         set disk.path /no/such/dir
+rejects "bad webhook"              "full URL"          notify discord --webhook notaurl
+rejects "flush of an unknown app"  "no logs"           flush nosuch
+printf 'apps:\n  x:\n    command: "true"\n    cron_restart: "nope"\n' > "$PROJ/badcron.yaml"
+rejects "bad cron in a config"     "cron_restart"      config validate -c "$PROJ/badcron.yaml"
+have "--version works" "$($SM2 --version)" "sm2"
+have "empty status --json is a list" "$(SM2_HOME="$WORK/empty" $SM2 status --json)" "[]"
+SM2_HOME="$WORK/empty" $SM2 kill >/dev/null
+
+section "logs --follow across rotation"
+$SM2 start tick --cmd 'i=0; while true; do echo "tick-$i-padpadpadpad"; i=$((i+1)); sleep 0.1; done' >/dev/null
+sleep 2
+$SM2 logs tick -f -n 1 > "$WORK/follow.out" & FOLLOW=$!
+sleep 0.5; $SM2 set logs.rotate now >/dev/null; sleep 0.5
+BEFORE="$(wc -l < "$WORK/follow.out")"; sleep 1; AFTER="$(wc -l < "$WORK/follow.out")"
+kill "$FOLLOW"; wait "$FOLLOW" 2>/dev/null
+if [ "$AFTER" -gt "$BEFORE" ]; then ok "keeps streaming"; else no "went silent after rotation"; fi
+$SM2 delete tick >/dev/null
 
 section "scheduled scripts"
 for _ in $(seq 70); do
