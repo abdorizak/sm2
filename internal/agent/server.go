@@ -473,6 +473,11 @@ func parseSignal(name string) (syscall.Signal, error) {
 		return syscall.SIGTERM, nil
 	}
 	if n, err := strconv.Atoi(name); err == nil {
+		// Signal 0 only tests for existence, so "sending" it would report
+		// success having done nothing; numbers past 64 are not signals.
+		if n < 1 || n > 64 {
+			return 0, fmt.Errorf("invalid signal number %d", n)
+		}
 		return syscall.Signal(n), nil
 	}
 	key := strings.ToUpper(strings.TrimPrefix(strings.ToUpper(name), "SIG"))
