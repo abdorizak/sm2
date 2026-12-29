@@ -169,3 +169,30 @@ func TestStopKillsWholeGroup(t *testing.T) {
 		t.Fatalf("state = %s, want STOPPED", st)
 	}
 }
+
+func TestWatchIgnored(t *testing.T) {
+	root := "/srv/my.github.io/node_modules_site"
+	patterns := []string{".git", "node_modules", "dist", "src/gen", "*.log", "/srv/my.github.io/node_modules_site/abs"}
+	cases := []struct {
+		rel  string
+		want bool
+	}{
+		{".", false}, // the root is never ignored, whatever its own path contains
+		{"main.go", false},
+		{"distributed/a.go", false},
+		{"src/generic/a.go", false},
+		{".github/workflows/ci.yml", false},
+		{".git", true},
+		{"a/node_modules/x/index.js", true},
+		{"dist", true},
+		{"src/gen/a.go", true},
+		{"logs/app.log", true},
+		{"abs/file", true},
+		{"absolute", false},
+	}
+	for _, c := range cases {
+		if got := watchIgnored(root, filepath.Join(root, c.rel), patterns); got != c.want {
+			t.Errorf("watchIgnored(%q) = %v, want %v", c.rel, got, c.want)
+		}
+	}
+}

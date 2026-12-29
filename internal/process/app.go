@@ -670,13 +670,11 @@ func (a *app) scanMtime(roots []string) time.Time {
 			if err != nil {
 				return nil
 			}
-			for _, ig := range ignore {
-				if ig != "" && strings.Contains(p, ig) {
-					if d.IsDir() {
-						return filepath.SkipDir
-					}
-					return nil
+			if watchIgnored(root, p, ignore) {
+				if d.IsDir() {
+					return filepath.SkipDir
 				}
+				return nil
 			}
 			if d.IsDir() {
 				return nil
@@ -688,6 +686,45 @@ func (a *app) scanMtime(roots []string) time.Time {
 		})
 	}
 	return newest
+}
+
+// watchIgnored reports whether path p, found under root, matches an ignore
+// pattern. Patterns match whole path components below the root ("dist",
+// "src/gen"), never a substring, so "dist" leaves "distributed" alone and a
+// root that itself lives under e.g. "my.github.io" is still watched. A pattern
+// without a slash may also be a glob on the file name ("*.log"); an absolute
+// pattern matches that path and everything below it.
+func watchIgnored(root, p string, patterns []string) bool {
+	rel, err := filepath.Rel(root, p)
+	if err != nil || rel == "." {
+		return false
+	}
+	rel = filepath.ToSlash(rel)
+	for _, pat := range patterns {
+		if pat == "" {
+			continue
+		}
+		if filepath.IsAbs(pat) {
+			pat = filepath.Clean(pat)
+			if p == pat || strings.HasPrefix(p, pat+string(filepath.Separator)) {
+				return true
+			}
+			continue
+		}
+		pat = strings.Trim(filepath.ToSlash(pat), "/")
+		if pat == "" {
+			continue
+		}
+		if strings.Contains("/"+rel+"/", "/"+pat+"/") {
+			return true
+		}
+		if !strings.Contains(pat, "/") {
+			if ok, _ := filepath.Match(pat, filepath.Base(p)); ok {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // monitorCron runs the app whenever the cron schedule matches.
