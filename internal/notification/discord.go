@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -170,6 +171,9 @@ func (d *Discord) post(webhook string, payload []byte) error {
 		}
 		status := resp.StatusCode
 		wait := retryAfter(resp)
+		// Drain the (small) body so the connection is reused for the next
+		// notification instead of paying for a new TLS handshake each time.
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
 		resp.Body.Close()
 
 		switch {
