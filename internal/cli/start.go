@@ -124,6 +124,7 @@ func newStartCmd() *cobra.Command {
 				Dir:            workdir,
 				Namespace:      namespace,
 				Env:            env,
+				BaseEnv:        os.Environ(),
 				Restart:        restart,
 				MaxRetries:     retries,
 				NoAutostart:    noAutostart,

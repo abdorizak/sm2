@@ -59,7 +59,7 @@ type Request struct {
 	Signal     string   `json:"signal,omitempty"`
 	ConfigPath string   `json:"config_path,omitempty"`
 	UpdateEnv  bool     `json:"update_env,omitempty"` // refresh the base env on restart
-	Env        []string `json:"env,omitempty"`        // caller's environment, for UpdateEnv
+	Env        []string `json:"env,omitempty"`        // caller's environment, for UpdateEnv and reload
 
 	Discord   *DiscordConfig   `json:"discord,omitempty"`    // for notify_set
 	LogRotate *LogRotateConfig `json:"log_rotate,omitempty"` // for rotate_set
@@ -68,18 +68,21 @@ type Request struct {
 
 // AppSpec describes an application the agent should manage.
 type AppSpec struct {
-	Name        string            `json:"name"`
-	Command     string            `json:"command"`
-	Dir         string            `json:"dir,omitempty"`
-	Namespace   string            `json:"namespace,omitempty"`
-	Env         map[string]string `json:"env,omitempty"`
-	Restart     string            `json:"restart,omitempty"` // always | on-failure (default) | never
-	MaxRetries  int               `json:"max_retries,omitempty"`
-	EnvFiles    []string          `json:"env_files,omitempty"`     // .env files, re-read on every launch
-	Instance    int               `json:"instance,omitempty"`      // index among an app's instances (NODE_APP_INSTANCE)
-	InstanceVar string            `json:"instance_var,omitempty"`  // extra variable that gets the index (pm2 instance_var)
-	FilterEnv   []string          `json:"filter_env,omitempty"`    // drop inherited vars with these prefixes ("*" = all)
-	MinUptimeMs int               `json:"min_uptime_ms,omitempty"` // runs shorter than this count toward MaxRetries
+	Name      string            `json:"name"`
+	Command   string            `json:"command"`
+	Dir       string            `json:"dir,omitempty"`
+	Namespace string            `json:"namespace,omitempty"`
+	Env       map[string]string `json:"env,omitempty"`
+	// BaseEnv is the environment (KEY=VALUE) the app inherits, captured from
+	// the caller's shell. Nil means the agent's environment.
+	BaseEnv     []string `json:"base_env,omitempty"`
+	Restart     string   `json:"restart,omitempty"` // always | on-failure (default) | never
+	MaxRetries  int      `json:"max_retries,omitempty"`
+	EnvFiles    []string `json:"env_files,omitempty"`     // .env files, re-read on every launch
+	Instance    int      `json:"instance,omitempty"`      // index among an app's instances (NODE_APP_INSTANCE)
+	InstanceVar string   `json:"instance_var,omitempty"`  // extra variable that gets the index (pm2 instance_var)
+	FilterEnv   []string `json:"filter_env,omitempty"`    // drop inherited vars with these prefixes ("*" = all)
+	MinUptimeMs int      `json:"min_uptime_ms,omitempty"` // runs shorter than this count toward MaxRetries
 
 	// Lifecycle tuning
 	NoAutostart    bool `json:"no_autostart,omitempty"`

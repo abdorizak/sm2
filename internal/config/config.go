@@ -472,27 +472,34 @@ func (c *Config) Render(format string) ([]byte, error) {
 	return yaml.Marshal(c)
 }
 
+// HomePath returns the config file in the sm2 home, or "" if there is none.
+func HomePath() string { return findIn(paths.Root()) }
+
 // ResolvePath returns the first config file that exists, checking the explicit
 // flag, then the current directory, then ~/.sm2, trying both sm2.toml and
 // sm2.yaml. Returns "" if none found.
 func ResolvePath(flag string) string {
-	candidates := []string{}
-	if flag != "" {
-		candidates = append(candidates, flag)
+	if flag != "" && isFile(flag) {
+		return flag
 	}
-	for _, dir := range []string{".", paths.Root()} {
-		candidates = append(candidates,
-			filepath.Join(dir, "sm2.toml"),
-			filepath.Join(dir, "sm2.yaml"),
-			filepath.Join(dir, "sm2.yml"),
-		)
+	if p := findIn("."); p != "" {
+		return p
 	}
-	for _, p := range candidates {
-		if info, err := os.Stat(p); err == nil && !info.IsDir() {
+	return HomePath()
+}
+
+func findIn(dir string) string {
+	for _, name := range []string{"sm2.toml", "sm2.yaml", "sm2.yml"} {
+		if p := filepath.Join(dir, name); isFile(p) {
 			return p
 		}
 	}
 	return ""
+}
+
+func isFile(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && !info.IsDir()
 }
 
 // DefaultYAML is the starter config written by `config init`.

@@ -92,6 +92,8 @@ sm2 start bot -e TOKEN=xoxb-… -- node telegram-bot.js
 - **Reboot survival & self-healing** — the agent auto-saves its live process
   list and resurrects it if it restarts; `save` / `resurrect` / `startup`
   (launchd & systemd) for boot.
+- **Safe agent lifecycle** — only one agent runs per user; if it crashes, the
+  next one stops leftover processes before relaunching them, so apps never run twice.
 - **Notifications** — Discord webhooks on start/stop/crash/restart, low disk space, and agent shutdown.
 - **Single binary** — auto-spawned agent, zero external dependencies.
 
@@ -259,6 +261,10 @@ by file extension. `sm2 config init` writes a starter. Relative paths are
 resolved from the config file's folder, and an app without a `directory` runs
 there. Every key is listed in the [config reference](https://sm2.dev/docs#config-reference).
 
+Run `sm2 config reload` to apply it. When the agent starts it loads only
+`~/.sm2/sm2.yaml` (or `.toml`) by itself; a project's config is applied when you
+reload it, and its apps then survive agent restarts like any other.
+
 ```yaml
 agent:
   name: production
@@ -289,8 +295,8 @@ health:                           # defaults for every health_check
 
 ### Environment & env files
 
-An app's environment is built in layers, each overriding the last: the agent's
-environment (minus anything `filter_env` drops), then `env_file` / `--env-file`,
+An app's environment is built in layers, each overriding the last: the shell
+you ran `sm2 start` or `sm2 config reload` from (minus anything `filter_env` drops), then `env_file` / `--env-file`,
 then `NODE_APP_INSTANCE` / `SM2_INSTANCE`, then `environment:` / `-e KEY=VALUE`.
 
 ```sh
@@ -303,8 +309,12 @@ A missing file is an error, and `sm2 describe` shows variable names, never value
 - **Change env in config** → `sm2 config reload` restarts the apps whose env (or
   anything else) changed, leaving the rest running.
 - **Pull your current shell env into a running app** → `sm2 restart <app> --update-env`.
-  A plain `sm2 restart` keeps the agent's older environment, so use `--update-env`
-  after you `export` something new.
+  A plain `sm2 restart` keeps the environment the app was started with, so use
+  `--update-env` after you `export` something new.
+
+The base is saved with the process list, so apps come back with the same environment
+after an agent restart or reboot. Those files (`~/.sm2/state.json`, `dump.json`) can
+therefore contain secrets from your shell; sm2 makes them readable only by you.
 
 `sm2 reload` is an alias of `restart`. sm2 restarts the process (a brief blip) —
 it is not a zero-downtime rolling reload.

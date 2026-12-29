@@ -1,6 +1,7 @@
 package process
 
 import (
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -33,6 +34,8 @@ const (
 	defaultBackoff   = 1 * time.Second
 	maxBackoff       = 30 * time.Second
 )
+
+var errShuttingDown = errors.New("agent is shutting down")
 
 // defaultWatchIgnore are always skipped by the file watcher.
 var defaultWatchIgnore = []string{".git", "node_modules", "__pycache__", ".sm2"}
@@ -71,6 +74,11 @@ type app struct {
 	spec   ipc.AppSpec
 	logger zerolog.Logger
 	sink   events.Sink
+	procs  *procTable
+
+	// opMu serializes start/stop/restart so overlapping operations cannot each
+	// launch a process. Acquire it before mu.
+	opMu sync.Mutex
 
 	mu         sync.Mutex
 	cmd        *exec.Cmd
@@ -80,7 +88,8 @@ type app struct {
 	startedAt  time.Time
 	stopping   bool
 	restarting bool
-	baseEnv    []string // overrides the inherited environment when non-nil
+	retired    bool     // the agent is shutting down; never launch again
+	baseEnv    []string // inherited environment; nil means the agent's own
 	unstable   int      // consecutive quick crashes (see MinUptimeMs)
 	health     string   // healthy | unhealthy | "" (no check, or none since launch)
 	healthErr  string
@@ -89,16 +98,22 @@ type app struct {
 	closeOnce sync.Once
 }
 
-func newApp(spec ipc.AppSpec, logger zerolog.Logger, sink events.Sink) *app {
+func newApp(spec ipc.AppSpec, logger zerolog.Logger, sink events.Sink, procs *procTable) *app {
 	if sink == nil {
 		sink = events.Noop{}
 	}
+	// The base env can change at runtime (--update-env), so it lives outside
+	// spec, which stays immutable and safe to read without the lock.
+	baseEnv := spec.BaseEnv
+	spec.BaseEnv = nil
 	a := &app{
-		spec:   spec,
-		logger: logger.With().Str("app", spec.Name).Logger(),
-		sink:   sink,
-		state:  StateStopped,
-		quit:   make(chan struct{}),
+		spec:    spec,
+		baseEnv: baseEnv,
+		logger:  logger.With().Str("app", spec.Name).Logger(),
+		sink:    sink,
+		procs:   procs,
+		state:   StateStopped,
+		quit:    make(chan struct{}),
 	}
 	a.startMonitors()
 	return a
@@ -167,6 +182,8 @@ func (a *app) emit(t events.Type, msg string) {
 
 // start launches the process for the first time.
 func (a *app) start() error {
+	a.opMu.Lock()
+	defer a.opMu.Unlock()
 	a.mu.Lock()
 	a.stopping = false
 	err := a.launchLocked()
@@ -179,6 +196,9 @@ func (a *app) start() error {
 
 // launchLocked spawns the process. Caller must hold a.mu.
 func (a *app) launchLocked() error {
+	if a.retired {
+		return errShuttingDown
+	}
 	a.state = StateStarting
 
 	stdout, err := os.OpenFile(paths.StdoutLog(a.spec.Name), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
@@ -221,6 +241,7 @@ func (a *app) launchLocked() error {
 	a.state = StateRunning
 	a.startedAt = time.Now()
 	a.health, a.healthErr = "", ""
+	a.procs.add(a.spec.Name, a.pid, a.killTimeout())
 	a.logger.Info().Int("pid", a.pid).Str("command", a.spec.Command).Msg("started")
 
 	go func() {
@@ -235,6 +256,7 @@ func (a *app) launchLocked() error {
 // onExit handles a process that has terminated, applying the restart policy.
 func (a *app) onExit(cmd *exec.Cmd, werr error) {
 	a.mu.Lock()
+	a.procs.remove(a.spec.Name, cmd.Process.Pid)
 	if a.cmd != cmd {
 		// This exit belongs to a superseded process; ignore.
 		a.mu.Unlock()
@@ -271,6 +293,12 @@ func (a *app) onExit(cmd *exec.Cmd, werr error) {
 		time.Sleep(delay)
 
 		a.mu.Lock()
+		if a.cmd != cmd {
+			// A manual or triggered restart already relaunched the app while
+			// we were waiting; launching again would orphan that process.
+			a.mu.Unlock()
+			return
+		}
 		if a.stopping {
 			a.state = StateStopped
 			a.mu.Unlock()
@@ -323,8 +351,22 @@ func (a *app) canRestartLocked(werr error) bool {
 	}
 }
 
+// retire prevents any further launch, including by a restart already underway.
+func (a *app) retire() {
+	a.mu.Lock()
+	a.retired = true
+	a.mu.Unlock()
+}
+
 // stop signals the process group and waits up to the kill timeout before SIGKILL.
 func (a *app) stop() {
+	a.opMu.Lock()
+	defer a.opMu.Unlock()
+	a.stopOp()
+}
+
+// stopOp does the work of stop. Caller must hold a.opMu.
+func (a *app) stopOp() {
 	a.mu.Lock()
 	a.stopping = true
 	pid := a.pid
@@ -361,11 +403,18 @@ func (a *app) stop() {
 // restart stops then starts the process. reset zeroes the restart counter
 // (manual restarts); reason is reported in the emitted event.
 func (a *app) restart(reset bool, reason string) error {
+	a.opMu.Lock()
+	defer a.opMu.Unlock()
+	return a.restartOp(reset, reason)
+}
+
+// restartOp does the work of restart. Caller must hold a.opMu.
+func (a *app) restartOp(reset bool, reason string) error {
 	a.mu.Lock()
 	a.restarting = true
 	a.mu.Unlock()
 
-	a.stop()
+	a.stopOp()
 
 	a.mu.Lock()
 	a.stopping = false
@@ -385,14 +434,21 @@ func (a *app) restart(reset bool, reason string) error {
 // triggerRestart is used by the monitors (memory/watch/cron); it only acts on
 // a running app and counts the restart without resetting the counter.
 func (a *app) triggerRestart(reason string) {
+	a.opMu.Lock()
+	defer a.opMu.Unlock()
 	if !a.running() {
 		return
 	}
 	a.mu.Lock()
+	if a.stopping {
+		// Being stopped; don't bring it back.
+		a.mu.Unlock()
+		return
+	}
 	a.restarts++
 	a.mu.Unlock()
 	a.logger.Info().Str("reason", reason).Msg("triggered restart")
-	if err := a.restart(false, reason); err != nil {
+	if err := a.restartOp(false, reason); err != nil {
 		a.logger.Error().Err(err).Msg("triggered restart failed")
 	}
 }
@@ -581,9 +637,9 @@ func (a *app) monitorCron(sched cronSchedule) {
 	}
 }
 
-// environ builds the process environment, lowest priority first: a base (the
-// agent's environment, or a refreshed one from --update-env), the app's env
-// files (re-read on every launch, so edits apply on restart), the instance
+// environ builds the process environment, lowest priority first: a base
+// (captured from the caller's shell, or the agent's environment if none was,
+// minus FilterEnv), the app's env files (re-read on every launch, so edits apply on restart), the instance
 // index, then the app's explicit overrides. For duplicate keys the last one
 // wins. Caller must hold a.mu.
 func (a *app) environ() ([]string, error) {
@@ -617,6 +673,16 @@ func (a *app) setBaseEnv(env []string) {
 	a.mu.Lock()
 	a.baseEnv = env
 	a.mu.Unlock()
+}
+
+// savedSpec returns the spec including the current base environment, for
+// persisting the app so it relaunches with the same environment.
+func (a *app) savedSpec() ipc.AppSpec {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	spec := a.spec
+	spec.BaseEnv = a.baseEnv
+	return spec
 }
 
 // humanBytes renders a byte count compactly (e.g. 18.4MB).

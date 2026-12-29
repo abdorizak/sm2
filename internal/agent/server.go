@@ -9,8 +9,10 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -32,6 +34,8 @@ type Server struct {
 	rotator  *rotator
 	disk     *diskMonitor
 	ln       net.Listener
+
+	saveMu sync.Mutex // orders auto-saves so an older list can't win
 }
 
 // Run starts the agent: it binds the Unix socket and serves requests until it
@@ -39,6 +43,33 @@ type Server struct {
 func Run(logger zerolog.Logger) error {
 	if err := paths.Ensure(); err != nil {
 		return err
+	}
+
+	// Only one agent may run: a second would take over the socket and leave
+	// the first supervising its apps unreachable.
+	lock, err := acquireLock()
+	if errors.Is(err, errLocked) {
+		logger.Info().Msg("another agent is already running; exiting")
+		return nil
+	} else if err != nil {
+		return fmt.Errorf("lock agent: %w", err)
+	}
+	defer lock.Close()
+	// Agents from before the lock existed only show up on the socket.
+	if conn, err := net.Dial("unix", paths.Socket()); err == nil {
+		conn.Close()
+		logger.Info().Msg("another agent is already running; exiting")
+		return nil
+	}
+
+	// Catch signals from the start, so one arriving while apps are being
+	// launched still shuts down cleanly afterwards.
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
+
+	// Written before the socket opens: if the agent answers, this is its pid.
+	if err := os.WriteFile(paths.PidFile(), []byte(strconv.Itoa(os.Getpid())), 0o644); err != nil {
+		return fmt.Errorf("write pid file: %w", err)
 	}
 
 	// Clear any stale socket left by a crashed agent.
@@ -61,16 +92,24 @@ func Run(logger zerolog.Logger) error {
 		ln:       ln,
 	}
 
-	if err := os.WriteFile(paths.PidFile(), []byte(strconv.Itoa(os.Getpid())), 0o644); err != nil {
-		logger.Warn().Err(err).Msg("could not write pid file")
-	}
-
 	logger.Info().Str("socket", paths.Socket()).Int("pid", os.Getpid()).Msg("agent listening")
 
-	// Best-effort: load any config found in the agent's working directory on
-	// startup so declared apps come up automatically.
-	if path := config.ResolvePath(""); path != "" {
-		s.loadConfig(path)
+	// A crashed agent leaves its apps running; stop them before relaunching.
+	process.CleanupOrphans(logger)
+
+	// Best-effort: load the config in the sm2 home, if any, so declared apps
+	// come up automatically. Project configs are applied only by an explicit
+	// `sm2 config reload`, never because of the directory sm2 was run from.
+	if path := config.HomePath(); path != "" {
+		// Relaunch declared apps with the environment they last ran with; the
+		// agent's own may be a bare boot environment.
+		saved := make(map[string][]string)
+		if specs, err := readState(); err == nil {
+			for _, spec := range specs {
+				saved[spec.Name] = spec.BaseEnv
+			}
+		}
+		_ = s.loadConfig(path, func(name string) []string { return saved[name] })
 	}
 	// Self-healing: bring back the apps the agent was running before it last
 	// stopped/crashed, then start auto-saving on every change.
@@ -88,12 +127,15 @@ func Run(logger zerolog.Logger) error {
 	go s.rotator.run(quit)
 	go s.disk.run(quit)
 
-	sig := make(chan os.Signal, 1)
-	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
+	done := make(chan struct{})
 	go func() {
+		defer close(done)
 		<-sig
 		logger.Info().Msg("shutting down")
-		apps := len(s.mgr.ActiveSpecs())
+		// Refuse new commands first: an app started now would be left behind.
+		_ = ln.Close() // also removes the socket
+		active, _ := s.mgr.ActiveSpecs()
+		apps := len(active)
 		s.notifier.Emit(events.Event{Type: events.AgentStopping, App: "agent",
 			Message: fmt.Sprintf("shutting down; stopping %d app(s)", apps), Time: time.Now()})
 		close(quit)
@@ -101,18 +143,14 @@ func Run(logger zerolog.Logger) error {
 		// Give queued notifications (agent stopping, per-app stops) a chance
 		// to reach Discord before the process exits.
 		s.notifier.Flush(5 * time.Second)
-		// Clean up before closing the listener: once Accept returns, the
-		// main goroutine may exit the process ahead of this one.
-		_ = os.Remove(paths.Socket())
 		_ = os.Remove(paths.PidFile())
-		_ = ln.Close()
-		os.Exit(0)
 	}()
 
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
 			if errors.Is(err, net.ErrClosed) {
+				<-done // exiting releases the lock, so finish stopping apps first
 				return nil
 			}
 			logger.Error().Err(err).Msg("accept failed")
@@ -266,7 +304,7 @@ func (s *Server) dispatch(req ipc.Request) ipc.Response {
 		if req.ConfigPath == "" {
 			return ipc.Response{Error: "no config file found"}
 		}
-		if err := s.loadConfig(req.ConfigPath); err != nil {
+		if err := s.loadConfig(req.ConfigPath, func(string) []string { return req.Env }); err != nil {
 			return ipc.Response{Error: err.Error()}
 		}
 		return ipc.Response{OK: true, Apps: s.mgr.Status()}
@@ -276,8 +314,9 @@ func (s *Server) dispatch(req ipc.Request) ipc.Response {
 	}
 }
 
-// loadConfig parses, validates and reconciles the config at path.
-func (s *Server) loadConfig(path string) error {
+// loadConfig parses, validates and reconciles the config at path. baseEnv
+// supplies the environment each launched app inherits (nil: the agent's).
+func (s *Server) loadConfig(path string, baseEnv func(name string) []string) error {
 	cfg, err := config.Load(path)
 	if err != nil {
 		s.logger.Warn().Err(err).Str("path", path).Msg("config load failed")
@@ -287,11 +326,29 @@ func (s *Server) loadConfig(path string) error {
 		s.logger.Warn().Err(err).Str("path", path).Msg("config invalid")
 		return err
 	}
-	s.notifier.Configure(cfg.Notifications.Discord.Enabled, cfg.Notifications.Discord.Webhook)
+	// The home config is re-read at every start, but any other is not, so
+	// persist its settings the way `sm2 notify` and `sm2 set` do.
+	persist := filepath.Dir(path) != filepath.Clean(paths.Root())
+	if d := cfg.Notifications.Discord; d != (config.Discord{}) {
+		s.notifier.Configure(d.Enabled, d.Webhook)
+		if persist {
+			if err := s.saveNotify(ipc.DiscordConfig{Enabled: d.Enabled, Webhook: d.Webhook}); err != nil {
+				s.logger.Warn().Err(err).Msg("could not save notification settings")
+			}
+		}
+	}
 	if cfg.Logs.Set() {
 		s.rotator.set(cfg.Logs.ToIPC())
+		if persist {
+			if err := s.saveRotate(s.rotator.get()); err != nil {
+				s.logger.Warn().Err(err).Msg("could not save log-rotation settings")
+			}
+		}
 	}
 	specs := cfg.Specs()
+	for i := range specs {
+		specs[i].BaseEnv = baseEnv(specs[i].Name)
+	}
 	if err := s.mgr.Reconcile(specs); err != nil {
 		s.logger.Error().Err(err).Msg("reconcile reported errors")
 		return err
@@ -307,7 +364,7 @@ func (s *Server) save() error {
 	if err != nil {
 		return err
 	}
-	if err := os.WriteFile(paths.Dump(), data, 0o644); err != nil {
+	if err := paths.WritePrivate(paths.Dump(), data); err != nil {
 		return err
 	}
 	s.logger.Info().Int("apps", len(specs)).Str("path", paths.Dump()).Msg("saved process list")
@@ -361,23 +418,38 @@ func (s *Server) loadNotify() {
 // autoSave persists the live (non-stopped) process list so the agent can
 // recover it after a crash or reboot. Called on every change to the set.
 func (s *Server) autoSave() {
-	data, err := json.MarshalIndent(s.mgr.ActiveSpecs(), "", "  ")
+	s.saveMu.Lock()
+	defer s.saveMu.Unlock()
+	specs, ok := s.mgr.ActiveSpecs()
+	if !ok {
+		return // shutting down: keep the list as it was before apps were stopped
+	}
+	data, err := json.MarshalIndent(specs, "", "  ")
 	if err != nil {
 		return
 	}
-	if err := os.WriteFile(paths.State(), data, 0o644); err != nil {
+	if err := paths.WritePrivate(paths.State(), data); err != nil {
 		s.logger.Warn().Err(err).Msg("auto-save failed")
 	}
 }
 
-// autoResurrect restarts apps recorded in the state file on agent startup.
-func (s *Server) autoResurrect() {
+// readState loads the auto-saved process list.
+func readState() ([]ipc.AppSpec, error) {
 	data, err := os.ReadFile(paths.State())
 	if err != nil {
-		return
+		return nil, err
 	}
 	var specs []ipc.AppSpec
-	if err := json.Unmarshal(data, &specs); err != nil || len(specs) == 0 {
+	if err := json.Unmarshal(data, &specs); err != nil {
+		return nil, err
+	}
+	return specs, nil
+}
+
+// autoResurrect restarts apps recorded in the state file on agent startup.
+func (s *Server) autoResurrect() {
+	specs, err := readState()
+	if err != nil || len(specs) == 0 {
 		return
 	}
 	if err := s.mgr.StartMany(specs); err != nil {

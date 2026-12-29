@@ -1,0 +1,146 @@
+package process
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/rs/zerolog"
+
+	"github.com/abdorizak/sm2/internal/ipc"
+	"github.com/abdorizak/sm2/internal/paths"
+)
+
+func newTestManager(t *testing.T) *Manager {
+	t.Helper()
+	t.Setenv("SM2_HOME", t.TempDir())
+	if err := paths.Ensure(); err != nil {
+		t.Fatal(err)
+	}
+	m := NewManager(zerolog.Nop(), nil)
+	t.Cleanup(m.StopAll)
+	return m
+}
+
+func countLines(t *testing.T, path string) int {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	return strings.Count(string(data), "\n")
+}
+
+func waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		if cond() {
+			return
+		}
+	}
+	t.Fatalf("timed out waiting for %s", what)
+}
+
+// A manual restart while an auto-restart is pending must not launch twice.
+func TestRestartDuringBackoffLaunchesOnce(t *testing.T) {
+	m := newTestManager(t)
+	dir := t.TempDir()
+	err := m.Start(ipc.AppSpec{
+		Name: "a", Dir: dir, Restart: "always", RestartDelayMs: 500,
+		Command: "echo run >> runs; [ -f ok ] || exit 1; exec sleep 60",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, _ := m.get("a")
+	waitFor(t, "backoff", func() bool { return a.status().State == StateRestarting })
+	if err := os.WriteFile(filepath.Join(dir, "ok"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Restart("a", "", false, nil); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(time.Second) // let the pending auto-restart fire
+	if n := countLines(t, filepath.Join(dir, "runs")); n != 2 {
+		t.Fatalf("launched %d times, want 2 (first run + manual restart)", n)
+	}
+}
+
+// Overlapping restarts must leave exactly one process alive.
+func TestConcurrentRestartsLeaveOneProcess(t *testing.T) {
+	m := newTestManager(t)
+	dir := t.TempDir()
+	err := m.Start(ipc.AppSpec{
+		Name: "a", Dir: dir, Command: "echo $$ >> pids; exec sleep 60",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pids := filepath.Join(dir, "pids")
+	waitFor(t, "first launch", func() bool { return countLines(t, pids) == 1 })
+
+	a, _ := m.get("a")
+	seen := map[int]bool{a.status().PID: true}
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	for i := 0; i < 5; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_ = m.Restart("a", "", false, nil)
+			mu.Lock()
+			seen[a.status().PID] = true
+			mu.Unlock()
+		}()
+	}
+	wg.Wait()
+
+	current := a.status().PID
+	for pid := range seen {
+		if pid == 0 || pid == current {
+			continue
+		}
+		p, _ := os.FindProcess(pid)
+		if err := p.Signal(syscall.Signal(0)); err == nil {
+			t.Errorf("pid %d still alive alongside current pid %d", pid, current)
+		}
+	}
+}
+
+func TestBaseEnv(t *testing.T) {
+	m := newTestManager(t)
+	err := m.Start(ipc.AppSpec{
+		Name: "a", Dir: t.TempDir(), Command: `echo "$A-$B"; exec sleep 60`,
+		BaseEnv: []string{"PATH=" + os.Getenv("PATH"), "A=base", "B=base"},
+		Env:     map[string]string{"B": "override"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	logHas := func(want string) func() bool {
+		return func() bool {
+			data, _ := os.ReadFile(paths.StdoutLog("a"))
+			return strings.Contains(string(data), want)
+		}
+	}
+	waitFor(t, "base env with override", logHas("base-override"))
+
+	saves := 0
+	m.SetOnChange(func() { saves++ })
+	fresh := []string{"PATH=" + os.Getenv("PATH"), "A=fresh"}
+	if err := m.Restart("a", "", true, fresh); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "refreshed env", logHas("fresh-override"))
+	if saves != 1 {
+		t.Errorf("--update-env triggered %d saves, want 1", saves)
+	}
+	specs, _ := m.ActiveSpecs()
+	if got := specs[0].BaseEnv; len(got) != 2 || got[1] != "A=fresh" {
+		t.Errorf("saved base env = %v, want the refreshed one", got)
+	}
+}

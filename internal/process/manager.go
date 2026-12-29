@@ -19,8 +19,10 @@ import (
 type Manager struct {
 	logger zerolog.Logger
 	sink   events.Sink
+	procs  *procTable
 
 	mu       sync.Mutex
+	closed   bool // set by StopAll; nothing may be launched afterwards
 	apps     map[string]*app
 	nextID   int
 	onChange func() // called (without the lock) after the process set changes
@@ -37,18 +39,20 @@ func (m *Manager) changed() {
 }
 
 // ActiveSpecs returns the specs of apps that are not deliberately stopped —
-// i.e. what should be running. Used for auto-save / auto-resurrect.
-func (m *Manager) ActiveSpecs() []ipc.AppSpec {
+// i.e. what should be running. Used for auto-save / auto-resurrect. ok is false
+// once StopAll has begun, when the states no longer reflect what should run.
+func (m *Manager) ActiveSpecs() (specs []ipc.AppSpec, ok bool) {
 	m.mu.Lock()
+	ok = !m.closed
 	out := make([]ipc.AppSpec, 0, len(m.apps))
 	for _, a := range m.apps {
 		if a.active() {
-			out = append(out, a.spec)
+			out = append(out, a.savedSpec())
 		}
 	}
 	m.mu.Unlock()
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
-	return out
+	return out, ok
 }
 
 // NewManager returns an empty process manager. Lifecycle events are emitted to
@@ -60,6 +64,7 @@ func NewManager(logger zerolog.Logger, sink events.Sink) *Manager {
 	return &Manager{
 		logger: logger,
 		sink:   sink,
+		procs:  &procTable{logger: logger, procs: make(map[string]procRecord)},
 		apps:   make(map[string]*app),
 	}
 }
@@ -76,6 +81,10 @@ func (m *Manager) Start(spec ipc.AppSpec) error {
 	}
 
 	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return errShuttingDown
+	}
 	if existing, ok := m.apps[spec.Name]; ok && existing.running() {
 		m.mu.Unlock()
 		return fmt.Errorf("app %q is already running", spec.Name)
@@ -87,7 +96,7 @@ func (m *Manager) Start(spec ipc.AppSpec) error {
 	} else {
 		m.nextID++
 	}
-	a := newApp(spec, m.logger, m.sink)
+	a := newApp(spec, m.logger, m.sink, m.procs)
 	a.id = id
 	m.apps[spec.Name] = a
 	m.mu.Unlock()
@@ -133,6 +142,8 @@ func (m *Manager) Restart(name, namespace string, updateEnv bool, env []string) 
 			errs = append(errs, err)
 		}
 	}
+	// Always save: this may have revived a stopped app or refreshed its env.
+	m.changed()
 	return errors.Join(errs...)
 }
 
@@ -209,7 +220,7 @@ func (m *Manager) Specs() []ipc.AppSpec {
 	m.mu.Lock()
 	out := make([]ipc.AppSpec, 0, len(m.apps))
 	for _, a := range m.apps {
-		out = append(out, a.spec)
+		out = append(out, a.savedSpec())
 	}
 	m.mu.Unlock()
 
@@ -295,9 +306,11 @@ func (m *Manager) Reconcile(specs []ipc.AppSpec) error {
 	return errors.Join(errs...)
 }
 
-// StopAll terminates every managed app; used during agent shutdown.
+// StopAll permanently terminates every managed app; used during agent shutdown.
+// Commands still in flight can no longer launch anything.
 func (m *Manager) StopAll() {
 	m.mu.Lock()
+	m.closed = true
 	apps := make([]*app, 0, len(m.apps))
 	for _, a := range m.apps {
 		apps = append(apps, a)
@@ -309,6 +322,7 @@ func (m *Manager) StopAll() {
 		wg.Add(1)
 		go func(a *app) {
 			defer wg.Done()
+			a.retire()
 			a.stop()
 		}(a)
 	}
@@ -357,6 +371,8 @@ func (m *Manager) get(name string) (*app, error) {
 }
 
 // specEqual reports whether two specs describe the same managed process.
+// BaseEnv is ignored: reloading a config from a different shell must not restart
+// apps whose declaration is unchanged.
 func specEqual(a, b ipc.AppSpec) bool {
 	if a.Command != b.Command || a.Dir != b.Dir || a.Namespace != b.Namespace ||
 		a.Restart != b.Restart || a.MaxRetries != b.MaxRetries ||

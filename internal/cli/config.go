@@ -109,7 +109,7 @@ func newConfigReloadCmd(path *string) *cobra.Command {
 				return err
 			}
 
-			resp, err := request(ipc.Request{Action: ipc.ActionReload, ConfigPath: abs})
+			resp, err := request(ipc.Request{Action: ipc.ActionReload, ConfigPath: abs, Env: os.Environ()})
 			if err != nil {
 				return err
 			}

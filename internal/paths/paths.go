@@ -43,12 +43,37 @@ func DiskFile() string { return filepath.Join(Root(), "disk.json") }
 // agent restarts). Distinct from Dump (the explicit `sm2 save`).
 func State() string { return filepath.Join(Root(), "state.json") }
 
+// LockFile is locked by the agent for as long as it lives.
+func LockFile() string { return filepath.Join(Root(), "agent.lock") }
+
+// RunningFile records the live app processes, so they can be cleaned up if the
+// agent dies without stopping them.
+func RunningFile() string { return filepath.Join(Root(), "running.json") }
+
 // AgentLog is where the daemon's own diagnostic log is written when detached.
 func AgentLog() string { return filepath.Join(LogDir(), "agent.log") }
 
 // Ensure creates the sm2 directories if they do not yet exist.
 func Ensure() error {
 	return os.MkdirAll(LogDir(), 0o755)
+}
+
+// WritePrivate atomically replaces path with an owner-only (0600) file. Process
+// lists hold app environments, which often contain secrets.
+func WritePrivate(path string, data []byte) error {
+	tmp, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+"-*") // created 0600
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name()) // no-op once renamed
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), path)
 }
 
 // StdoutLog / StderrLog return the log file paths for a named app.

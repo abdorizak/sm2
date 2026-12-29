@@ -9,6 +9,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/abdorizak/sm2/internal/agent"
 	"github.com/abdorizak/sm2/internal/ipc"
 	"github.com/abdorizak/sm2/internal/paths"
 )
@@ -47,19 +48,49 @@ func sendTo(socket string, req ipc.Request) (ipc.Response, error) {
 }
 
 // ensureAgent starts a detached agent process if one is not already listening.
+// If another agent is still starting or shutting down, it waits for it.
 func ensureAgent() error {
 	if ping() {
 		return nil
-	}
-
-	exe, err := os.Executable()
-	if err != nil {
-		return fmt.Errorf("locate sm2 binary: %w", err)
 	}
 	if err := paths.Ensure(); err != nil {
 		return err
 	}
 
+	const (
+		maxAttempts = 3
+		retryAfter  = 2 * time.Second // time for a spawned agent to take the lock
+	)
+	var (
+		attempts  int
+		lastSpawn time.Time
+		deadline  = time.Now().Add(time.Minute)
+	)
+	for time.Now().Before(deadline) {
+		if ping() {
+			return nil
+		}
+		if !agent.Locked() && time.Since(lastSpawn) > retryAfter {
+			if attempts == maxAttempts {
+				break
+			}
+			if err := spawnAgent(); err != nil {
+				return err
+			}
+			attempts++
+			lastSpawn = time.Now()
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	return fmt.Errorf("agent did not become ready (see %s)", paths.AgentLog())
+}
+
+// spawnAgent launches a detached agent process.
+func spawnAgent() error {
+	exe, err := os.Executable()
+	if err != nil {
+		return fmt.Errorf("locate sm2 binary: %w", err)
+	}
 	logFile, err := os.OpenFile(paths.AgentLog(), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 	if err != nil {
 		return err
@@ -75,16 +106,7 @@ func ensureAgent() error {
 		return fmt.Errorf("start agent: %w", err)
 	}
 	// Don't wait on it; let it run in the background.
-	_ = cmd.Process.Release()
-
-	// Wait for the socket to come up.
-	for i := 0; i < 50; i++ {
-		if ping() {
-			return nil
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
-	return fmt.Errorf("agent did not become ready (see %s)", paths.AgentLog())
+	return cmd.Process.Release()
 }
 
 // ping reports whether the agent answers on the socket.

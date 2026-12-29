@@ -171,7 +171,7 @@ func TestHealthCheckRestarts(t *testing.T) {
 		HealthIntervalMs: 100,
 		HealthTimeoutMs:  1000,
 		HealthRetries:    2,
-	}, zerolog.Nop(), nil)
+	}, zerolog.Nop(), nil, &procTable{procs: map[string]procRecord{}})
 	defer func() { a.stop(); a.close() }()
 	if err := a.start(); err != nil {
 		t.Fatal(err)

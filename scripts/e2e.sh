@@ -149,6 +149,29 @@ have "update-env injects new var" "$(tail -1 "$SM2_HOME/logs/envapp.stdout.log")
 have "reload alias works" "$($SM2 reload envapp 2>&1)" "restarted"
 unset RX_E2E_VAR
 
+section "start inherits the caller's environment"
+export RX_E2E_START=fromshell
+$SM2 start envstart --cmd 'echo "S=[$RX_E2E_START]"; while true; do sleep 1; done' >/dev/null
+unset RX_E2E_START
+sleep 1
+have "start passes the shell env" "$(tail -1 "$SM2_HOME/logs/envstart.stdout.log")" "S=[fromshell]"
+have "state file is private" "$(ls -l "$SM2_HOME/state.json")" "-rw-------"
+$SM2 kill >/dev/null
+: > "$SM2_HOME/logs/envstart.stdout.log"
+$SM2 ping >/dev/null; sleep 1
+have "env survives an agent restart" "$(tail -1 "$SM2_HOME/logs/envstart.stdout.log")" "S=[fromshell]"
+$SM2 delete envstart >/dev/null
+
+section "restart during backoff launches one process"
+$SM2 start dup --restart always --restart-delay 2s --cmd "echo run >> '$WORK/dup.runs'; [ -f '$WORK/dup.ok' ] || exit 1; exec sleep 1000" >/dev/null
+sleep 1
+touch "$WORK/dup.ok"
+$SM2 restart dup >/dev/null
+sleep 3
+RUNS="$(wc -l < "$WORK/dup.runs" | tr -d ' ')"
+if [ "$RUNS" = 2 ]; then ok "no duplicate launch"; else no "expected 2 launches, got $RUNS"; fi
+$SM2 delete dup >/dev/null
+
 section "notify (Discord, no real webhook)"
 have "notify status starts unconfigured" "$($SM2 notify status 2>&1)" "not configured"
 have "notify discord enables" "$($SM2 notify discord --webhook 'http://127.0.0.1:9/x/secrettoken' 2>&1)" "enabled"
@@ -203,6 +226,48 @@ if command -v python3 >/dev/null 2>&1; then
 else
   printf "  ${DIM}(skipped: python3 not found)${OFF}\n"
 fi
+
+section "agent lifecycle"
+# Runs in its own home so these agents don't disturb the apps above.
+MAIN_HOME="$SM2_HOME"
+export SM2_HOME="$WORK/life"
+alive() { kill -0 "$1" 2>/dev/null; }
+for _ in 1 2 3 4 5 6; do "$SM2" ping >/dev/null 2>&1 & done; wait
+sleep 2
+N="$(pgrep -f "$SM2 agent" | while read -r p; do
+  [ "$p" = "$(cat "$MAIN_HOME/agent.pid" 2>/dev/null)" ] || echo "$p"; done | wc -l | tr -d ' ')"
+if [ "$N" = 1 ]; then ok "simultaneous commands start one agent"; else no "expected 1 agent, got $N"; fi
+
+$SM2 start crashy --cmd "echo \$\$ >> '$WORK/crashy.pids'; exec sleep 1000" >/dev/null
+sleep 1
+kill -9 "$(cat "$SM2_HOME/agent.pid")"; sleep 0.5
+have "app relaunched after an agent crash" "$($SM2 status)" "RUNNING"
+sleep 0.5
+OLD="$(head -1 "$WORK/crashy.pids")"; NEW="$(tail -1 "$WORK/crashy.pids")"
+if [ "$OLD" != "$NEW" ] && alive "$NEW" && ! alive "$OLD"; then ok "crashed agent's process was cleaned up"; else no "duplicate after agent crash ($OLD, $NEW)"; fi
+
+$SM2 start stubborn --kill-timeout 2s --cmd "echo \$\$ > '$WORK/stubborn.pid'; trap '' TERM; while true; do sleep 1; done" >/dev/null
+sleep 0.5
+AGENT="$(cat "$SM2_HOME/agent.pid")"
+$SM2 kill >/dev/null
+if ! alive "$AGENT" && ! alive "$(cat "$WORK/stubborn.pid")"; then ok "kill waits for agent and apps"; else no "kill returned early"; fi
+have "process list survives kill" "$(cat "$SM2_HOME/state.json")" "stubborn"
+
+sleep 1000 & BYSTANDER=$!
+echo "$BYSTANDER" > "$SM2_HOME/agent.pid"
+have "kill reports no agent for a stale pid" "$($SM2 kill)" "not running"
+if alive "$BYSTANDER"; then ok "kill spares an unrelated process"; else no "kill hit an unrelated process"; fi
+kill "$BYSTANDER" 2>/dev/null; wait "$BYSTANDER" 2>/dev/null
+
+rm -f "$SM2_HOME/state.json"
+mkdir -p "$WORK/cfgproj/sub"
+printf 'apps:\n  local:\n    command: "pwd; exec sleep 1000"\n    directory: sub\n' > "$WORK/cfgproj/sm2.yaml"
+have "status ignores a project config" "$(cd "$WORK/cfgproj" && $SM2 status)" "no applications"
+have "reload applies it" "$(cd "$WORK/cfgproj" && $SM2 config reload)" "local"
+sleep 0.5
+have "directory is relative to the config file" "$(cat "$SM2_HOME/logs/local.stdout.log")" "cfgproj/sub"
+$SM2 kill >/dev/null
+export SM2_HOME="$MAIN_HOME"
 
 section "save / resurrect (survives agent kill)"
 $SM2 save >/dev/null
