@@ -27,6 +27,10 @@ type rotator struct {
 	mu    sync.Mutex
 	cfg   ipc.LogRotateConfig
 	sched *process.CronSchedule // parsed Interval, or nil
+
+	// runMu lets one rotation pass run at a time: a `sm2 logs rotate` request
+	// arriving during a background pass would shift the same backups twice.
+	runMu sync.Mutex
 }
 
 func newRotator(logger zerolog.Logger, notifier *notification.Discord) *rotator {
@@ -106,6 +110,8 @@ func (r *rotator) run(quit <-chan struct{}) {
 
 // rotateBySize rotates each live log that has grown past the size limit.
 func (r *rotator) rotateBySize() {
+	r.runMu.Lock()
+	defer r.runMu.Unlock()
 	cfg := r.get()
 	if !cfg.Enabled {
 		return
@@ -131,6 +137,8 @@ func (r *rotator) rotateBySize() {
 
 // rotateByCron rotates every live log when the schedule matches now.
 func (r *rotator) rotateByCron(now time.Time) {
+	r.runMu.Lock()
+	defer r.runMu.Unlock()
 	r.mu.Lock()
 	cfg := r.cfg
 	sched := r.sched
@@ -154,6 +162,8 @@ func (r *rotator) rotateByCron(now time.Time) {
 // rotateNow forces rotation of every non-empty live log, ignoring the size
 // limit and the enabled flag (it's an explicit user request).
 func (r *rotator) rotateNow() (int, error) {
+	r.runMu.Lock()
+	defer r.runMu.Unlock()
 	cfg := normalizeRotate(r.get())
 	logs, err := logrotate.LiveLogs(paths.LogDir())
 	if err != nil {
