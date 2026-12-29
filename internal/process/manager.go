@@ -30,11 +30,21 @@ type Manager struct {
 
 // SetOnChange registers a callback invoked after the managed set changes
 // (start/stop/delete/reconcile). Used by the agent to auto-save live state.
-func (m *Manager) SetOnChange(fn func()) { m.onChange = fn }
+func (m *Manager) SetOnChange(fn func()) {
+	m.mu.Lock()
+	m.onChange = fn
+	m.mu.Unlock()
+}
 
+// changed runs the callback. Apps call it from their own goroutines when a run
+// ends, possibly while SetOnChange is being called, so the field is read under
+// the lock; the callback itself runs without it.
 func (m *Manager) changed() {
-	if m.onChange != nil {
-		m.onChange()
+	m.mu.Lock()
+	fn := m.onChange
+	m.mu.Unlock()
+	if fn != nil {
+		fn()
 	}
 }
 

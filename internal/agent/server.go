@@ -120,6 +120,8 @@ func Run(logger zerolog.Logger) error {
 	// stopped/crashed, then start auto-saving on every change.
 	s.autoResurrect()
 	s.mgr.SetOnChange(s.autoSave)
+	// An app that finished while the callback was not yet set went unsaved.
+	s.autoSave()
 
 	// Apply notification, log-rotation and disk-monitor settings saved via
 	// the CLI (after config so an explicit CLI setting wins on startup).
