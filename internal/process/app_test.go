@@ -221,3 +221,30 @@ func TestTriggeredRestartsDoNotUseRetries(t *testing.T) {
 		return now.State == StateRunning && now.PID != st.PID && now.Restarts == 3
 	})
 }
+
+// Stopping several slow apps takes about one kill timeout, not one each.
+func TestStopAllIsConcurrent(t *testing.T) {
+	m := newTestManager(t)
+	for _, name := range []string{"a", "b", "c", "d"} {
+		err := m.Start(ipc.AppSpec{
+			Name: name, Dir: t.TempDir(), KillTimeoutMs: 500,
+			Command: "trap '' TERM; while :; do sleep 1; done",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	time.Sleep(200 * time.Millisecond) // let the shells install their traps
+	began := time.Now()
+	if err := m.Stop("all", ""); err != nil {
+		t.Fatal(err)
+	}
+	if took := time.Since(began); took > 1500*time.Millisecond {
+		t.Errorf("stopping 4 apps took %s, want about one 500ms kill timeout", took)
+	}
+	for _, st := range m.Status() {
+		if st.State != StateStopped {
+			t.Errorf("%s is %s after stop", st.Name, st.State)
+		}
+	}
+}

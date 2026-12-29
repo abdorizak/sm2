@@ -125,11 +125,24 @@ func (m *Manager) Stop(name, namespace string) error {
 	if err != nil {
 		return err
 	}
-	for _, a := range apps {
-		a.stop()
-	}
+	stopEach(apps)
 	m.changed()
 	return nil
+}
+
+// stopEach stops apps at the same time, so stopping many costs one kill
+// timeout rather than one per app. (Restart stays one at a time on purpose:
+// that keeps the other instances of an app serving while each is replaced.)
+func stopEach(apps []*app) {
+	var wg sync.WaitGroup
+	for _, a := range apps {
+		wg.Add(1)
+		go func(a *app) {
+			defer wg.Done()
+			a.stop()
+		}(a)
+	}
+	wg.Wait()
 }
 
 // Restart restarts the targeted application(s). When updateEnv is true, the
@@ -163,8 +176,8 @@ func (m *Manager) Delete(name, namespace string) error {
 	if err != nil {
 		return err
 	}
+	stopEach(apps)
 	for _, a := range apps {
-		a.stop()
 		a.close()
 		m.mu.Lock()
 		delete(m.apps, a.spec.Name)
