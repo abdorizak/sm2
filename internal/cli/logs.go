@@ -2,7 +2,6 @@ package cli
 
 import (
 	"bufio"
-	"bytes"
 	"fmt"
 	"io"
 	"os"
@@ -39,7 +38,7 @@ func newLogsCmd() *cobra.Command {
 			}
 			defer f.Close()
 
-			if err := printLastLines(f, lines); err != nil {
+			if err := printLastLines(os.Stdout, f, lines); err != nil {
 				return err
 			}
 			if !follow {
@@ -55,30 +54,67 @@ func newLogsCmd() *cobra.Command {
 	return cmd
 }
 
-// printLastLines prints up to n trailing lines of f and leaves the offset at EOF.
-func printLastLines(f *os.File, n int) error {
-	data, err := io.ReadAll(f)
+// printLastLines writes up to n trailing lines of f to w and leaves the offset
+// at the end of what it printed. Only the tail of the file is read, so a large
+// log costs no more than a small one, and lines may be of any length.
+// n <= 0 prints the whole file.
+func printLastLines(w io.Writer, f *os.File, n int) error {
+	size, err := f.Seek(0, io.SeekEnd)
 	if err != nil {
 		return err
 	}
-	lines := splitLines(data)
-	if n > 0 && len(lines) > n {
-		lines = lines[len(lines)-n:]
+	var start int64
+	if n > 0 {
+		if start, err = tailOffset(f, size, n); err != nil {
+			return err
+		}
 	}
-	for _, l := range lines {
-		fmt.Println(l)
+	if _, err := f.Seek(start, io.SeekStart); err != nil {
+		return err
+	}
+	if _, err := io.Copy(w, io.LimitReader(f, size-start)); err != nil {
+		return err
+	}
+	// Finish an unterminated last line so the shell prompt starts cleanly.
+	if size > start {
+		last := make([]byte, 1)
+		if _, err := f.ReadAt(last, size-1); err == nil && last[0] != '\n' {
+			_, err = io.WriteString(w, "\n")
+			return err
+		}
 	}
 	return nil
 }
 
-func splitLines(data []byte) []string {
-	var out []string
-	s := bufio.NewScanner(bytes.NewReader(data))
-	s.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-	for s.Scan() {
-		out = append(out, s.Text())
+// tailOffset returns the offset at which the last n lines of the first size
+// bytes of f begin, scanning backwards in blocks.
+func tailOffset(f io.ReaderAt, size int64, n int) (int64, error) {
+	const block = 64 * 1024
+	buf := make([]byte, block)
+	found := 0
+	for end := size; end > 0; {
+		start := end - block
+		if start < 0 {
+			start = 0
+		}
+		b := buf[:end-start]
+		if _, err := f.ReadAt(b, start); err != nil && err != io.EOF {
+			return 0, err
+		}
+		i := len(b) - 1
+		if end == size && b[i] == '\n' {
+			i-- // the newline that ends the last line starts no new one
+		}
+		for ; i >= 0; i-- {
+			if b[i] == '\n' {
+				if found++; found == n {
+					return start + int64(i) + 1, nil
+				}
+			}
+		}
+		end = start
 	}
-	return out
+	return 0, nil
 }
 
 // tail polls the file for appended content and prints it until interrupted.
