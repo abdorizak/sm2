@@ -4,12 +4,24 @@ package cli
 import (
 	"os"
 	"path/filepath"
+	"runtime/debug"
 
 	"github.com/spf13/cobra"
 )
 
 // version is the sm2 build version (overridable via -ldflags).
-var version = "0.1.0-dev"
+var version = devVersion
+
+const devVersion = "0.1.0-dev"
+
+func init() {
+	// `go install …@v1.2.3` sets no ldflags, but records the module version.
+	if info, ok := debug.ReadBuildInfo(); ok && version == devVersion {
+		if v := info.Main.Version; v != "" && v != "(devel)" {
+			version = v
+		}
+	}
+}
 
 // invokedName returns the command name as the user typed it, so help and usage
 // reflect the binary name (sm2, or a custom symlink).

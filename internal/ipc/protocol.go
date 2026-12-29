@@ -106,6 +106,9 @@ type AppSpec struct {
 	// Completed marks a saved app that had finished its work, so an agent
 	// restart lists it again without running it again.
 	Completed bool `json:"completed,omitempty"`
+	// Started marks a saved NoAutostart app that was running, so an agent
+	// restart brings it back like any other running app.
+	Started bool `json:"started,omitempty"`
 
 	// Lifecycle tuning
 	NoAutostart    bool `json:"no_autostart,omitempty"`

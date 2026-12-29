@@ -102,7 +102,7 @@ func (m *Manager) Start(spec ipc.AppSpec) error {
 	m.mu.Unlock()
 
 	var startErr error
-	if !spec.NoAutostart && !spec.Completed {
+	if (!spec.NoAutostart || spec.Started) && !spec.Completed {
 		startErr = a.start()
 	}
 	m.changed()
@@ -371,8 +371,9 @@ func (m *Manager) get(name string) (*app, error) {
 }
 
 // specEqual reports whether two specs describe the same managed process.
-// Completed is runtime state, and BaseEnv is ignored too: reloading a config from a different shell must not restart
-// apps whose declaration is unchanged.
+// Completed and Started are runtime state, and BaseEnv is ignored too: reloading
+// a config from a different shell must not restart apps whose declaration is
+// unchanged.
 func specEqual(a, b ipc.AppSpec) bool {
 	if a.Command != b.Command || a.Dir != b.Dir || a.Namespace != b.Namespace ||
 		a.Restart != b.Restart || a.MaxRetries != b.MaxRetries ||

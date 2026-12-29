@@ -8,10 +8,6 @@
 
 ---
 
-> 🚧 **sm2 is in active development (pre-release).** It works and is tested, but
-> commands, flags and config may still change before a stable `v1.0.0`. Try it,
-> and please report anything rough.
-
 sm2 is a single Go binary that runs your applications, watches them, and brings
 them back when they die. It pairs a small CLI with a background agent that talks
 over a local Unix socket — no daemon to configure, no runtime to install.

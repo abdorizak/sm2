@@ -35,7 +35,7 @@ func newUpdateCmd() *cobra.Command {
 		},
 	}
 	cmd.Flags().BoolVar(&checkOnly, "check", false, "only check for a newer version; don't install")
-	cmd.Flags().StringVar(&pinned, "version", "", "install a specific version (e.g. v0.1.0-dev.3)")
+	cmd.Flags().StringVar(&pinned, "version", "", "install a specific version (e.g. v0.1.0)")
 	return cmd
 }
 
@@ -77,20 +77,29 @@ func runUpdate(checkOnly bool, pinned string) error {
 	return nil
 }
 
-// latestRelease returns the newest release tag (including pre-releases).
+// latestRelease returns the newest release tag: the newest stable one, or for
+// someone already on a pre-release, the newest of any kind.
 func latestRelease(client *http.Client) (string, error) {
 	body, err := httpGet(client, "https://api.github.com/repos/"+ghRepo+"/releases")
 	if err != nil {
 		return "", fmt.Errorf("check latest release: %w", err)
 	}
 	var rels []struct {
-		TagName string `json:"tag_name"`
+		TagName    string `json:"tag_name"`
+		Prerelease bool   `json:"prerelease"`
 	}
 	if err := json.Unmarshal(body, &rels); err != nil {
 		return "", fmt.Errorf("parse releases: %w", err)
 	}
 	if len(rels) == 0 {
 		return "", fmt.Errorf("no releases found")
+	}
+	if !strings.Contains(version, "-") {
+		for _, r := range rels {
+			if !r.Prerelease {
+				return r.TagName, nil
+			}
+		}
 	}
 	return rels[0].TagName, nil
 }

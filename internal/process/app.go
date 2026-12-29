@@ -113,6 +113,7 @@ func newApp(spec ipc.AppSpec, logger zerolog.Logger, sink events.Sink, procs *pr
 		state = StateCompleted
 		spec.Completed = false
 	}
+	spec.Started = false
 	a := &app{
 		spec:    spec,
 		baseEnv: baseEnv,
@@ -341,6 +342,7 @@ func (a *app) onExit(cmd *exec.Cmd, werr error) {
 	a.state = StateFailed
 	a.mu.Unlock()
 	a.logger.Error().Err(werr).Msg("exited; not restarting")
+	a.saved()
 	a.emit(events.AppCrashed, exitMessage(werr))
 }
 
@@ -743,6 +745,7 @@ func (a *app) savedSpec() ipc.AppSpec {
 	spec := a.spec
 	spec.BaseEnv = a.baseEnv
 	spec.Completed = a.state == StateCompleted
+	spec.Started = spec.NoAutostart && (a.state == StateRunning || a.state == StateRestarting)
 	return spec
 }
 

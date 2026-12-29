@@ -117,6 +117,8 @@ Type=forking
 ExecStart=%s resurrect
 ExecStop=%s kill
 Restart=on-failure
+# One app running out of memory must not take the others down.
+OOMPolicy=continue
 
 [Install]
 WantedBy=default.target
@@ -127,6 +129,7 @@ WantedBy=default.target
 	}
 	fmt.Printf("wrote systemd user unit: %s\n", path)
 	fmt.Printf("enable it with:\n  systemctl --user daemon-reload && systemctl --user enable --now sm2\n")
+	fmt.Println("to start at boot, not only when you log in:\n  sudo loginctl enable-linger $USER")
 	fmt.Println("then save your process list any time with: sm2 save")
 	return nil
 }

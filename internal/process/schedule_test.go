@@ -93,3 +93,28 @@ func TestAlwaysAppThatExhaustsRetriesFails(t *testing.T) {
 	a, _ := m.get("a")
 	waitFor(t, "failure", func() bool { return a.status().State == StateFailed })
 }
+
+// An app registered with NoAutostart and later started by hand comes back
+// after an agent restart; one that was never started does not.
+func TestStartedNoAutostartAppComesBack(t *testing.T) {
+	m := newTestManager(t)
+	for _, name := range []string{"started", "waiting"} {
+		if err := m.Start(ipc.AppSpec{Name: name, Command: "exec sleep 60", NoAutostart: true}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := m.Restart("started", "", false, nil); err != nil {
+		t.Fatal(err)
+	}
+	saved := m.Specs()
+	next := newTestManager(t)
+	if err := next.StartMany(saved); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{"started": StateRunning, "waiting": StateStopped}
+	for _, a := range next.Status() {
+		if a.State != want[a.Name] {
+			t.Errorf("%s is %s after agent restart, want %s", a.Name, a.State, want[a.Name])
+		}
+	}
+}

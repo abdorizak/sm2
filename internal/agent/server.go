@@ -113,6 +113,7 @@ func Run(logger zerolog.Logger) error {
 			old := saved[spec.Name]
 			spec.BaseEnv = old.BaseEnv
 			spec.Completed = old.Completed && old.Command == spec.Command
+			spec.Started = old.Started
 		})
 	}
 	// Self-healing: bring back the apps the agent was running before it last

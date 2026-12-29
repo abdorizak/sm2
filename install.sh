@@ -33,13 +33,14 @@ case "$arch" in
   *) err "unsupported architecture: $arch" ;;
 esac
 
-# --- resolve version (latest release, including pre-releases) ---
+# --- resolve version (latest stable release, or the newest pre-release if none) ---
 version="${SM2_VERSION:-}"
 if [ -z "$version" ]; then
   info "Resolving latest release…"
   # Fetch fully, then parse — piping curl into `grep -m1` closes the pipe early
   # and trips pipefail with "curl: (23)".
-  releases=$(curl -fsSL "https://api.github.com/repos/$REPO/releases") \
+  releases=$(curl -fsSL "https://api.github.com/repos/$REPO/releases/latest" 2>/dev/null) \
+    || releases=$(curl -fsSL "https://api.github.com/repos/$REPO/releases") \
     || err "could not query GitHub releases (set SM2_VERSION=… to skip)"
   version=$(printf '%s\n' "$releases" | awk -F'"' '/"tag_name":/ && v==""{v=$4} END{print v}')
 fi
