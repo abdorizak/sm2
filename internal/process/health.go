@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os/exec"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -120,6 +121,12 @@ func (a *app) probe(timeout time.Duration) error {
 			return err
 		}
 		cmd.Env = env
+		// The check gets its own process group so a timeout kills everything
+		// it started, not only the shell. WaitDelay covers a survivor that
+		// still holds the output pipe, which would otherwise block the read.
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+		cmd.WaitDelay = time.Second
 		out, err := cmd.CombinedOutput()
 		if ctx.Err() == context.DeadlineExceeded {
 			return fmt.Errorf("timed out after %s", timeout)

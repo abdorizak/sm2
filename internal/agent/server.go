@@ -26,6 +26,10 @@ import (
 	"github.com/abdorizak/sm2/internal/process"
 )
 
+// requestTimeout bounds how long a connected client may take to send its
+// request. Handling the request (e.g. stopping apps) is not limited by it.
+const requestTimeout = 10 * time.Second
+
 // Server is the agent daemon.
 type Server struct {
 	logger   zerolog.Logger
@@ -120,6 +124,8 @@ func Run(logger zerolog.Logger) error {
 	// stopped/crashed, then start auto-saving on every change.
 	s.autoResurrect()
 	s.mgr.SetOnChange(s.autoSave)
+	// An app that finished while the callback was not yet set went unsaved.
+	s.autoSave()
 
 	// Apply notification, log-rotation and disk-monitor settings saved via
 	// the CLI (after config so an explicit CLI setting wins on startup).
@@ -168,6 +174,9 @@ func Run(logger zerolog.Logger) error {
 func (s *Server) handle(conn net.Conn) {
 	defer conn.Close()
 
+	// The CLI sends its request at once. Without a deadline a client that
+	// connects and says nothing would hold this goroutine for ever.
+	_ = conn.SetReadDeadline(time.Now().Add(requestTimeout))
 	var req ipc.Request
 	if err := json.NewDecoder(conn).Decode(&req); err != nil {
 		s.reply(conn, ipc.Response{Error: "bad request: " + err.Error()})
@@ -471,6 +480,11 @@ func parseSignal(name string) (syscall.Signal, error) {
 		return syscall.SIGTERM, nil
 	}
 	if n, err := strconv.Atoi(name); err == nil {
+		// Signal 0 only tests for existence, so "sending" it would report
+		// success having done nothing; numbers past 64 are not signals.
+		if n < 1 || n > 64 {
+			return 0, fmt.Errorf("invalid signal number %d", n)
+		}
 		return syscall.Signal(n), nil
 	}
 	key := strings.ToUpper(strings.TrimPrefix(strings.ToUpper(name), "SIG"))

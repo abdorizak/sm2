@@ -70,12 +70,16 @@ func Rotate(path string, retain int, compress bool) error {
 
 	// Drop the oldest backup that would be pushed past the retention limit,
 	// then shift each remaining backup up by one (.1 -> .2, .2 -> .3, …).
-	_ = os.Remove(fmt.Sprintf("%s.%d%s", path, retain, ext))
-	for i := retain - 1; i >= 1; i-- {
-		from := fmt.Sprintf("%s.%d%s", path, i, ext)
-		to := fmt.Sprintf("%s.%d%s", path, i+1, ext)
-		if _, err := os.Stat(from); err == nil {
-			_ = os.Rename(from, to)
+	// Both plain and gzipped backups are handled, whatever compress is now:
+	// otherwise switching the setting would strand the other kind forever.
+	for _, e := range []string{"", ".gz"} {
+		_ = os.Remove(fmt.Sprintf("%s.%d%s", path, retain, e))
+		for i := retain - 1; i >= 1; i-- {
+			from := fmt.Sprintf("%s.%d%s", path, i, e)
+			to := fmt.Sprintf("%s.%d%s", path, i+1, e)
+			if _, err := os.Stat(from); err == nil {
+				_ = os.Rename(from, to)
+			}
 		}
 	}
 

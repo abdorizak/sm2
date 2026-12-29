@@ -92,7 +92,7 @@ type app struct {
 	restarting bool
 	retired    bool     // the agent is shutting down; never launch again
 	baseEnv    []string // inherited environment; nil means the agent's own
-	unstable   int      // consecutive quick crashes (see MinUptimeMs)
+	unstable   int      // restarts after an exit, counted against MaxRetries; with MinUptimeMs, only consecutive quick ones
 	health     string   // healthy | unhealthy | "" (no check, or none since launch)
 	healthErr  string
 
@@ -356,11 +356,10 @@ func exitMessage(werr error) string {
 // canRestartLocked decides whether the policy allows another restart.
 // Caller must hold a.mu.
 func (a *app) canRestartLocked(werr error) bool {
-	count := a.restarts
-	if a.spec.MinUptimeMs > 0 {
-		count = a.unstable
-	}
-	if a.spec.MaxRetries > 0 && count >= a.spec.MaxRetries {
+	// Only restarts after an exit count against max_retries. a.restarts also
+	// counts restarts sm2 triggered itself (watch, memory, health, cron), and
+	// those must not use up the budget for real crashes.
+	if a.spec.MaxRetries > 0 && a.unstable >= a.spec.MaxRetries {
 		return false
 	}
 	switch a.spec.Restart {
@@ -380,7 +379,8 @@ func (a *app) retire() {
 	a.mu.Unlock()
 }
 
-// stop signals the process group and waits up to the kill timeout before SIGKILL.
+// stop signals the process group and waits up to the kill timeout for every
+// process in it to exit before sending SIGKILL.
 func (a *app) stop() {
 	a.opMu.Lock()
 	defer a.opMu.Unlock()
@@ -402,23 +402,31 @@ func (a *app) stopOp() {
 	// Negative pid targets the whole process group.
 	_ = syscall.Kill(-pid, syscall.SIGTERM)
 
-	deadline := time.Now().Add(a.killTimeout())
-	for time.Now().Before(deadline) {
-		a.mu.Lock()
-		alive := a.pid != 0
-		a.mu.Unlock()
-		if !alive {
-			return
-		}
-		time.Sleep(100 * time.Millisecond)
+	// Wait for the whole group, not only its leader: a shell dies on SIGTERM
+	// at once while the program it started is still shutting down. Returning
+	// then would let a restart overlap the old process, and would never
+	// escalate to SIGKILL if that process hangs.
+	if a.waitGone(pid, a.killTimeout()) {
+		return
 	}
+	a.logger.Warn().Msg("graceful stop timed out; sending SIGKILL")
+	_ = syscall.Kill(-pid, syscall.SIGKILL)
+	a.waitGone(pid, 2*time.Second)
+}
 
-	a.mu.Lock()
-	pid = a.pid
-	a.mu.Unlock()
-	if pid != 0 {
-		a.logger.Warn().Msg("graceful stop timed out; sending SIGKILL")
-		_ = syscall.Kill(-pid, syscall.SIGKILL)
+// waitGone waits up to d for the process pid to be reaped and for its process
+// group to empty. It reports whether both happened.
+func (a *app) waitGone(pid int, d time.Duration) bool {
+	for deadline := time.Now().Add(d); ; time.Sleep(20 * time.Millisecond) {
+		a.mu.Lock()
+		reaped := a.pid != pid
+		a.mu.Unlock()
+		if reaped && syscall.Kill(-pid, 0) == syscall.ESRCH {
+			return true
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
 	}
 }
 
@@ -524,8 +532,21 @@ func (a *app) signal(sig syscall.Signal) error {
 	return syscall.Kill(-pid, sig)
 }
 
+// status returns the app's snapshot including its resource use.
 func (a *app) status() ipc.AppStatus {
+	st := a.snapshot()
+	// Sampled outside the lock; ps can take tens of ms.
+	if st.State == StateRunning && st.PID > 0 {
+		st.CPUPercent, st.MemoryBytes = sampleResources(st.PID)
+	}
+	return st
+}
+
+// snapshot returns the app's status without resource use, which costs a ps
+// call; callers reporting on many apps sample once and fill it in themselves.
+func (a *app) snapshot() ipc.AppStatus {
 	a.mu.Lock()
+	defer a.mu.Unlock()
 	st := ipc.AppStatus{
 		ID:        a.id,
 		Name:      a.spec.Name,
@@ -539,17 +560,7 @@ func (a *app) status() ipc.AppStatus {
 	}
 	if a.state == StateRunning {
 		st.Health, st.HealthError = a.health, a.healthErr
-	}
-	if a.state == StateRunning {
 		st.Uptime = shortDuration(time.Since(a.startedAt))
-	}
-	pid := a.pid
-	running := a.state == StateRunning
-	a.mu.Unlock()
-
-	// Sample resource usage outside the lock; ps can take tens of ms.
-	if running && pid > 0 {
-		st.CPUPercent, st.MemoryBytes = sampleResources(pid)
 	}
 	return st
 }
@@ -661,13 +672,11 @@ func (a *app) scanMtime(roots []string) time.Time {
 			if err != nil {
 				return nil
 			}
-			for _, ig := range ignore {
-				if ig != "" && strings.Contains(p, ig) {
-					if d.IsDir() {
-						return filepath.SkipDir
-					}
-					return nil
+			if watchIgnored(root, p, ignore) {
+				if d.IsDir() {
+					return filepath.SkipDir
 				}
+				return nil
 			}
 			if d.IsDir() {
 				return nil
@@ -681,18 +690,65 @@ func (a *app) scanMtime(roots []string) time.Time {
 	return newest
 }
 
+// watchIgnored reports whether path p, found under root, matches an ignore
+// pattern. Patterns match whole path components below the root ("dist",
+// "src/gen"), never a substring, so "dist" leaves "distributed" alone and a
+// root that itself lives under e.g. "my.github.io" is still watched. A pattern
+// without a slash may also be a glob on the file name ("*.log"); an absolute
+// pattern matches that path and everything below it.
+func watchIgnored(root, p string, patterns []string) bool {
+	rel, err := filepath.Rel(root, p)
+	if err != nil || rel == "." {
+		return false
+	}
+	rel = filepath.ToSlash(rel)
+	for _, pat := range patterns {
+		if pat == "" {
+			continue
+		}
+		if filepath.IsAbs(pat) {
+			pat = filepath.Clean(pat)
+			if p == pat || strings.HasPrefix(p, pat+string(filepath.Separator)) {
+				return true
+			}
+			continue
+		}
+		pat = strings.Trim(filepath.ToSlash(pat), "/")
+		if pat == "" {
+			continue
+		}
+		if strings.Contains("/"+rel+"/", "/"+pat+"/") {
+			return true
+		}
+		if !strings.Contains(pat, "/") {
+			if ok, _ := filepath.Match(pat, filepath.Base(p)); ok {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // monitorCron runs the app whenever the cron schedule matches.
 func (a *app) monitorCron(sched cronSchedule) {
+	var last time.Time // the last minute checked
 	for {
-		now := time.Now()
-		next := now.Truncate(time.Minute).Add(time.Minute)
+		next := time.Now().Truncate(time.Minute).Add(time.Minute)
 		timer := time.NewTimer(time.Until(next))
 		select {
 		case <-a.quit:
 			timer.Stop()
 			return
 		case <-timer.C:
-			if sched.match(time.Now()) {
+			// Check each minute once. If the clock is stepped back, the timer
+			// fires inside a minute that was already checked; without this the
+			// schedule would run twice.
+			now := time.Now().Truncate(time.Minute)
+			if !now.After(last) {
+				continue
+			}
+			last = now
+			if sched.match(now) {
 				a.scheduledRun()
 			}
 		}

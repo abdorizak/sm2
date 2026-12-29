@@ -30,11 +30,21 @@ type Manager struct {
 
 // SetOnChange registers a callback invoked after the managed set changes
 // (start/stop/delete/reconcile). Used by the agent to auto-save live state.
-func (m *Manager) SetOnChange(fn func()) { m.onChange = fn }
+func (m *Manager) SetOnChange(fn func()) {
+	m.mu.Lock()
+	m.onChange = fn
+	m.mu.Unlock()
+}
 
+// changed runs the callback. Apps call it from their own goroutines when a run
+// ends, possibly while SetOnChange is being called, so the field is read under
+// the lock; the callback itself runs without it.
 func (m *Manager) changed() {
-	if m.onChange != nil {
-		m.onChange()
+	m.mu.Lock()
+	fn := m.onChange
+	m.mu.Unlock()
+	if fn != nil {
+		fn()
 	}
 }
 
@@ -115,11 +125,24 @@ func (m *Manager) Stop(name, namespace string) error {
 	if err != nil {
 		return err
 	}
-	for _, a := range apps {
-		a.stop()
-	}
+	stopEach(apps)
 	m.changed()
 	return nil
+}
+
+// stopEach stops apps at the same time, so stopping many costs one kill
+// timeout rather than one per app. (Restart stays one at a time on purpose:
+// that keeps the other instances of an app serving while each is replaced.)
+func stopEach(apps []*app) {
+	var wg sync.WaitGroup
+	for _, a := range apps {
+		wg.Add(1)
+		go func(a *app) {
+			defer wg.Done()
+			a.stop()
+		}(a)
+	}
+	wg.Wait()
 }
 
 // Restart restarts the targeted application(s). When updateEnv is true, the
@@ -153,8 +176,8 @@ func (m *Manager) Delete(name, namespace string) error {
 	if err != nil {
 		return err
 	}
+	stopEach(apps)
 	for _, a := range apps {
-		a.stop()
 		a.close()
 		m.mu.Lock()
 		delete(m.apps, a.spec.Name)
@@ -205,11 +228,30 @@ func (m *Manager) Describe(name string) (*ipc.AppDetail, error) {
 // Status returns a snapshot of every managed app, sorted by name.
 func (m *Manager) Status() []ipc.AppStatus {
 	m.mu.Lock()
-	out := make([]ipc.AppStatus, 0, len(m.apps))
+	apps := make([]*app, 0, len(m.apps))
 	for _, a := range m.apps {
-		out = append(out, a.status())
+		apps = append(apps, a)
 	}
 	m.mu.Unlock()
+
+	// One ps call covers every app, and it runs without the manager lock so a
+	// status request never holds up starting, stopping or saving.
+	out := make([]ipc.AppStatus, 0, len(apps))
+	var groups map[int]usage
+	for _, a := range apps {
+		st := a.snapshot()
+		if st.State == StateRunning && st.PID > 0 {
+			if groups == nil {
+				groups = sampleGroups()
+				if groups == nil {
+					groups = map[int]usage{}
+				}
+			}
+			u := groups[st.PID]
+			st.CPUPercent, st.MemoryBytes = u.cpu, u.rss
+		}
+		out = append(out, st)
+	}
 
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out

@@ -20,6 +20,12 @@ func TestParseCronAndMatch(t *testing.T) {
 		{"0 9-17 * * 1-5", time.Date(2026, 6, 27, 13, 0, 0, 0, time.UTC), false}, // Saturday
 		{"30 0 1,15 * *", time.Date(2026, 6, 15, 0, 30, 0, 0, time.UTC), true},
 		{"30 0 1,15 * *", time.Date(2026, 6, 16, 0, 30, 0, 0, time.UTC), false},
+		// Both day fields restricted: either one matching is enough.
+		{"0 0 1 * 1", time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC), true},    // the 1st (a Monday)
+		{"0 0 1 * 1", time.Date(2026, 7, 1, 0, 0, 0, 0, time.UTC), true},    // the 1st (a Wednesday)
+		{"0 0 1 * 1", time.Date(2026, 6, 8, 0, 0, 0, 0, time.UTC), true},    // a Monday, not the 1st
+		{"0 0 1 * 1", time.Date(2026, 6, 9, 0, 0, 0, 0, time.UTC), false},   // neither
+		{"0 0 */2 * 1", time.Date(2026, 6, 9, 0, 0, 0, 0, time.UTC), false}, // "*/2" is not a restriction: both must match
 	}
 	for _, c := range cases {
 		s, err := parseCron(c.expr)

@@ -142,10 +142,15 @@ func TestProbe(t *testing.T) {
 		{"test -n \"$PROBE_VAR\"", true, ""}, // runs with the app's env
 		{"echo nope >&2; exit 2", false, "nope"},
 		{"sleep 5", false, "timed out"},
+		{"sleep 5 | cat", false, "timed out"}, // children holding the pipe
 	}
 	for _, c := range cases {
 		a := &app{spec: ipc.AppSpec{HealthCheck: c.check, Dir: dir, Env: map[string]string{"PROBE_VAR": "1"}}}
+		began := time.Now()
 		err := a.probe(500 * time.Millisecond)
+		if took := time.Since(began); took > 3*time.Second {
+			t.Errorf("probe(%q) took %s, want it cut off at the timeout", c.check, took)
+		}
 		if (err == nil) != c.healthy {
 			t.Errorf("probe(%q) = %v, want healthy=%v", c.check, err, c.healthy)
 			continue
@@ -202,10 +207,15 @@ func TestMinUptimeCountsOnlyQuickCrashes(t *testing.T) {
 	if !a.canRestartLocked(crash) {
 		t.Error("stable app should keep restarting despite 50 lifetime restarts")
 	}
-	// Without min_uptime, every restart counts (sm2's original rule).
-	b := &app{spec: ipc.AppSpec{Restart: "always", MaxRetries: 2}, restarts: 2}
+	// Without min_uptime, every restart after an exit counts, quick or not…
+	b := &app{spec: ipc.AppSpec{Restart: "always", MaxRetries: 2}, restarts: 2, unstable: 2}
 	if b.canRestartLocked(crash) {
-		t.Error("without min_uptime, max_retries counts all restarts")
+		t.Error("without min_uptime, max_retries counts every restart after an exit")
+	}
+	// …but restarts sm2 triggered itself (watch, memory, health) do not.
+	c := &app{spec: ipc.AppSpec{Restart: "always", MaxRetries: 2}, restarts: 2}
+	if !c.canRestartLocked(crash) {
+		t.Error("triggered restarts must not use up max_retries")
 	}
 }
 

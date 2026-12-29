@@ -144,3 +144,107 @@ func TestBaseEnv(t *testing.T) {
 		t.Errorf("saved base env = %v, want the refreshed one", got)
 	}
 }
+
+// Stop must wait for (and if needed kill) the whole process group: the shell
+// dies on SIGTERM while a child that ignores it lives on.
+func TestStopKillsWholeGroup(t *testing.T) {
+	m := newTestManager(t)
+	err := m.Start(ipc.AppSpec{
+		Name: "a", Dir: t.TempDir(), KillTimeoutMs: 300,
+		Command: "(trap '' TERM; exec sleep 60) & wait",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, _ := m.get("a")
+	pid := a.status().PID
+	time.Sleep(200 * time.Millisecond) // let the subshell install its trap
+	if err := m.Stop("a", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Kill(-pid, 0); err != syscall.ESRCH {
+		t.Fatalf("process group %d still has members after stop (err=%v)", pid, err)
+	}
+	if st := a.status().State; st != StateStopped {
+		t.Fatalf("state = %s, want STOPPED", st)
+	}
+}
+
+func TestWatchIgnored(t *testing.T) {
+	root := "/srv/my.github.io/node_modules_site"
+	patterns := []string{".git", "node_modules", "dist", "src/gen", "*.log", "/srv/my.github.io/node_modules_site/abs"}
+	cases := []struct {
+		rel  string
+		want bool
+	}{
+		{".", false}, // the root is never ignored, whatever its own path contains
+		{"main.go", false},
+		{"distributed/a.go", false},
+		{"src/generic/a.go", false},
+		{".github/workflows/ci.yml", false},
+		{".git", true},
+		{"a/node_modules/x/index.js", true},
+		{"dist", true},
+		{"src/gen/a.go", true},
+		{"logs/app.log", true},
+		{"abs/file", true},
+		{"absolute", false},
+	}
+	for _, c := range cases {
+		if got := watchIgnored(root, filepath.Join(root, c.rel), patterns); got != c.want {
+			t.Errorf("watchIgnored(%q) = %v, want %v", c.rel, got, c.want)
+		}
+	}
+}
+
+// Restarts sm2 triggers itself (watch, memory, health) must not use up
+// max_retries: a crash afterwards still gets restarted.
+func TestTriggeredRestartsDoNotUseRetries(t *testing.T) {
+	m := newTestManager(t)
+	err := m.Start(ipc.AppSpec{
+		Name: "a", Dir: t.TempDir(), MaxRetries: 2, RestartDelayMs: 10,
+		Command: "exec sleep 60",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, _ := m.get("a")
+	a.triggerRestart("file change")
+	a.triggerRestart("file change")
+	st := a.status()
+	if st.Restarts != 2 || st.State != StateRunning {
+		t.Fatalf("after triggered restarts: %+v", st)
+	}
+	_ = syscall.Kill(st.PID, syscall.SIGKILL)
+	waitFor(t, "restart after crash", func() bool {
+		now := a.status()
+		return now.State == StateRunning && now.PID != st.PID && now.Restarts == 3
+	})
+}
+
+// Stopping several slow apps takes about one kill timeout, not one each.
+func TestStopAllIsConcurrent(t *testing.T) {
+	m := newTestManager(t)
+	for _, name := range []string{"a", "b", "c", "d"} {
+		err := m.Start(ipc.AppSpec{
+			Name: name, Dir: t.TempDir(), KillTimeoutMs: 500,
+			Command: "trap '' TERM; while :; do sleep 1; done",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	time.Sleep(200 * time.Millisecond) // let the shells install their traps
+	began := time.Now()
+	if err := m.Stop("all", ""); err != nil {
+		t.Fatal(err)
+	}
+	if took := time.Since(began); took > 1500*time.Millisecond {
+		t.Errorf("stopping 4 apps took %s, want about one 500ms kill timeout", took)
+	}
+	for _, st := range m.Status() {
+		if st.State != StateStopped {
+			t.Errorf("%s is %s after stop", st.Name, st.State)
+		}
+	}
+}

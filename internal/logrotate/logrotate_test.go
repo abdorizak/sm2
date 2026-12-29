@@ -140,3 +140,28 @@ func mustRotate(t *testing.T, path string, retain int, compress bool) {
 		t.Fatalf("rotate: %v", err)
 	}
 }
+
+// Backups made before compress was switched on are still shifted and pruned.
+func TestRotateAfterCompressChange(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "app.log")
+	write(t, path, "one")
+	mustRotate(t, path, 2, false) // app.log.1
+	write(t, path, "two")
+	mustRotate(t, path, 2, true) // app.log.1.gz, app.log.2
+	if _, err := os.Stat(path + ".1"); !os.IsNotExist(err) {
+		t.Errorf("plain backup .1 was not shifted (err=%v)", err)
+	}
+	if got, err := os.ReadFile(path + ".2"); err != nil || string(got) != "one" {
+		t.Errorf("plain backup should now be .2: %q, %v", got, err)
+	}
+	write(t, path, "three")
+	mustRotate(t, path, 2, true) // .2 pruned, .1.gz -> .2.gz
+	if _, err := os.Stat(path + ".2"); !os.IsNotExist(err) {
+		t.Errorf("plain backup past retention was not pruned (err=%v)", err)
+	}
+	for _, name := range []string{".1.gz", ".2.gz"} {
+		if _, err := os.Stat(path + name); err != nil {
+			t.Errorf("missing %s: %v", name, err)
+		}
+	}
+}
