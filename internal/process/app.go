@@ -731,16 +731,24 @@ func watchIgnored(root, p string, patterns []string) bool {
 
 // monitorCron runs the app whenever the cron schedule matches.
 func (a *app) monitorCron(sched cronSchedule) {
+	var last time.Time // the last minute checked
 	for {
-		now := time.Now()
-		next := now.Truncate(time.Minute).Add(time.Minute)
+		next := time.Now().Truncate(time.Minute).Add(time.Minute)
 		timer := time.NewTimer(time.Until(next))
 		select {
 		case <-a.quit:
 			timer.Stop()
 			return
 		case <-timer.C:
-			if sched.match(time.Now()) {
+			// Check each minute once. If the clock is stepped back, the timer
+			// fires inside a minute that was already checked; without this the
+			// schedule would run twice.
+			now := time.Now().Truncate(time.Minute)
+			if !now.After(last) {
+				continue
+			}
+			last = now
+			if sched.match(now) {
 				a.scheduledRun()
 			}
 		}

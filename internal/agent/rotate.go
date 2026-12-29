@@ -80,6 +80,7 @@ func (r *rotator) run(quit <-chan struct{}) {
 	size := time.NewTicker(30 * time.Second)
 	defer size.Stop()
 
+	var last time.Time // the last minute checked against the schedule
 	next := time.Now().Truncate(time.Minute).Add(time.Minute)
 	minute := time.NewTimer(time.Until(next))
 	defer minute.Stop()
@@ -91,7 +92,12 @@ func (r *rotator) run(quit <-chan struct{}) {
 		case <-size.C:
 			r.rotateBySize()
 		case <-minute.C:
-			r.rotateByCron(time.Now())
+			// Check each minute once: after the clock is stepped back the
+			// timer fires inside a minute that was already checked.
+			if now := time.Now().Truncate(time.Minute); now.After(last) {
+				last = now
+				r.rotateByCron(now)
+			}
 			next = time.Now().Truncate(time.Minute).Add(time.Minute)
 			minute.Reset(time.Until(next))
 		}
