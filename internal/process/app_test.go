@@ -144,3 +144,28 @@ func TestBaseEnv(t *testing.T) {
 		t.Errorf("saved base env = %v, want the refreshed one", got)
 	}
 }
+
+// Stop must wait for (and if needed kill) the whole process group: the shell
+// dies on SIGTERM while a child that ignores it lives on.
+func TestStopKillsWholeGroup(t *testing.T) {
+	m := newTestManager(t)
+	err := m.Start(ipc.AppSpec{
+		Name: "a", Dir: t.TempDir(), KillTimeoutMs: 300,
+		Command: "(trap '' TERM; exec sleep 60) & wait",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, _ := m.get("a")
+	pid := a.status().PID
+	time.Sleep(200 * time.Millisecond) // let the subshell install its trap
+	if err := m.Stop("a", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Kill(-pid, 0); err != syscall.ESRCH {
+		t.Fatalf("process group %d still has members after stop (err=%v)", pid, err)
+	}
+	if st := a.status().State; st != StateStopped {
+		t.Fatalf("state = %s, want STOPPED", st)
+	}
+}

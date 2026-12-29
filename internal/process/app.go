@@ -380,7 +380,8 @@ func (a *app) retire() {
 	a.mu.Unlock()
 }
 
-// stop signals the process group and waits up to the kill timeout before SIGKILL.
+// stop signals the process group and waits up to the kill timeout for every
+// process in it to exit before sending SIGKILL.
 func (a *app) stop() {
 	a.opMu.Lock()
 	defer a.opMu.Unlock()
@@ -402,23 +403,31 @@ func (a *app) stopOp() {
 	// Negative pid targets the whole process group.
 	_ = syscall.Kill(-pid, syscall.SIGTERM)
 
-	deadline := time.Now().Add(a.killTimeout())
-	for time.Now().Before(deadline) {
-		a.mu.Lock()
-		alive := a.pid != 0
-		a.mu.Unlock()
-		if !alive {
-			return
-		}
-		time.Sleep(100 * time.Millisecond)
+	// Wait for the whole group, not only its leader: a shell dies on SIGTERM
+	// at once while the program it started is still shutting down. Returning
+	// then would let a restart overlap the old process, and would never
+	// escalate to SIGKILL if that process hangs.
+	if a.waitGone(pid, a.killTimeout()) {
+		return
 	}
+	a.logger.Warn().Msg("graceful stop timed out; sending SIGKILL")
+	_ = syscall.Kill(-pid, syscall.SIGKILL)
+	a.waitGone(pid, 2*time.Second)
+}
 
-	a.mu.Lock()
-	pid = a.pid
-	a.mu.Unlock()
-	if pid != 0 {
-		a.logger.Warn().Msg("graceful stop timed out; sending SIGKILL")
-		_ = syscall.Kill(-pid, syscall.SIGKILL)
+// waitGone waits up to d for the process pid to be reaped and for its process
+// group to empty. It reports whether both happened.
+func (a *app) waitGone(pid int, d time.Duration) bool {
+	for deadline := time.Now().Add(d); ; time.Sleep(20 * time.Millisecond) {
+		a.mu.Lock()
+		reaped := a.pid != pid
+		a.mu.Unlock()
+		if reaped && syscall.Kill(-pid, 0) == syscall.ESRCH {
+			return true
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
 	}
 }
 
