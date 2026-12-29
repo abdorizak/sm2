@@ -196,3 +196,28 @@ func TestWatchIgnored(t *testing.T) {
 		}
 	}
 }
+
+// Restarts sm2 triggers itself (watch, memory, health) must not use up
+// max_retries: a crash afterwards still gets restarted.
+func TestTriggeredRestartsDoNotUseRetries(t *testing.T) {
+	m := newTestManager(t)
+	err := m.Start(ipc.AppSpec{
+		Name: "a", Dir: t.TempDir(), MaxRetries: 2, RestartDelayMs: 10,
+		Command: "exec sleep 60",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, _ := m.get("a")
+	a.triggerRestart("file change")
+	a.triggerRestart("file change")
+	st := a.status()
+	if st.Restarts != 2 || st.State != StateRunning {
+		t.Fatalf("after triggered restarts: %+v", st)
+	}
+	_ = syscall.Kill(st.PID, syscall.SIGKILL)
+	waitFor(t, "restart after crash", func() bool {
+		now := a.status()
+		return now.State == StateRunning && now.PID != st.PID && now.Restarts == 3
+	})
+}

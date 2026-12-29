@@ -92,7 +92,7 @@ type app struct {
 	restarting bool
 	retired    bool     // the agent is shutting down; never launch again
 	baseEnv    []string // inherited environment; nil means the agent's own
-	unstable   int      // consecutive quick crashes (see MinUptimeMs)
+	unstable   int      // restarts after an exit, counted against MaxRetries; with MinUptimeMs, only consecutive quick ones
 	health     string   // healthy | unhealthy | "" (no check, or none since launch)
 	healthErr  string
 
@@ -356,11 +356,10 @@ func exitMessage(werr error) string {
 // canRestartLocked decides whether the policy allows another restart.
 // Caller must hold a.mu.
 func (a *app) canRestartLocked(werr error) bool {
-	count := a.restarts
-	if a.spec.MinUptimeMs > 0 {
-		count = a.unstable
-	}
-	if a.spec.MaxRetries > 0 && count >= a.spec.MaxRetries {
+	// Only restarts after an exit count against max_retries. a.restarts also
+	// counts restarts sm2 triggered itself (watch, memory, health, cron), and
+	// those must not use up the budget for real crashes.
+	if a.spec.MaxRetries > 0 && a.unstable >= a.spec.MaxRetries {
 		return false
 	}
 	switch a.spec.Restart {

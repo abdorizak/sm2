@@ -207,10 +207,15 @@ func TestMinUptimeCountsOnlyQuickCrashes(t *testing.T) {
 	if !a.canRestartLocked(crash) {
 		t.Error("stable app should keep restarting despite 50 lifetime restarts")
 	}
-	// Without min_uptime, every restart counts (sm2's original rule).
-	b := &app{spec: ipc.AppSpec{Restart: "always", MaxRetries: 2}, restarts: 2}
+	// Without min_uptime, every restart after an exit counts, quick or not…
+	b := &app{spec: ipc.AppSpec{Restart: "always", MaxRetries: 2}, restarts: 2, unstable: 2}
 	if b.canRestartLocked(crash) {
-		t.Error("without min_uptime, max_retries counts all restarts")
+		t.Error("without min_uptime, max_retries counts every restart after an exit")
+	}
+	// …but restarts sm2 triggered itself (watch, memory, health) do not.
+	c := &app{spec: ipc.AppSpec{Restart: "always", MaxRetries: 2}, restarts: 2}
+	if !c.canRestartLocked(crash) {
+		t.Error("triggered restarts must not use up max_retries")
 	}
 }
 
