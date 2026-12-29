@@ -11,6 +11,7 @@ const (
 	AppStarted    Type = "APPLICATION_STARTED"
 	AppStopped    Type = "APPLICATION_STOPPED"
 	AppCrashed    Type = "APPLICATION_CRASHED"
+	AppCompleted  Type = "APPLICATION_COMPLETED"
 	AppRestarted  Type = "APPLICATION_RESTARTED"
 	LogRotated    Type = "LOG_ROTATED"
 	DiskLow       Type = "DISK_SPACE_LOW"

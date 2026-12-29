@@ -58,6 +58,22 @@ sm2 save                                        # snapshot for reboot survival
 `sm2` is a single binary — it starts and talks to a background agent for you;
 there is no separate daemon to run.
 
+### Script files
+
+Give `start` a file instead of a name and command, and sm2 picks the program from
+its extension (`.js` → `node`, `.py` → `python3`, `.sh` → `bash`, `.ts`, `.rb`, `.php`, `.pl`):
+
+```sh
+sm2 start app.js                              # named "app", runs: node app.js
+sm2 start worker.py --name jobs -- --queue high
+sm2 start app.js --interpreter /opt/node24/bin/node
+sm2 start ./report.sh --no-autostart --cron-restart "0 3 * * *"   # only at 3am
+```
+
+A script that finishes successfully shows as `COMPLETED`. It isn't restarted (unless
+you use `--restart always`) or run again when the agent restarts; `sm2 restart <name>`
+or its `--cron-restart` schedule runs it again.
+
 ### Examples
 
 ```sh
@@ -88,7 +104,7 @@ sm2 start bot -e TOKEN=xoxb-… -- node telegram-bot.js
 - **Env files & health checks** — load `.env` files from anywhere, and restart
   apps whose HTTP/TCP/command health check keeps failing.
 - **Restart triggers** — `--max-memory-restart`, `--watch` (file changes),
-  `--cron-restart` (schedule).
+  `--cron-restart` (schedule; also reruns scripts that have finished).
 - **Reboot survival & self-healing** — the agent auto-saves its live process
   list and resurrects it if it restarts; `save` / `resurrect` / `startup`
   (launchd & systemd) for boot.

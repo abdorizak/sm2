@@ -84,6 +84,10 @@ type AppSpec struct {
 	FilterEnv   []string `json:"filter_env,omitempty"`    // drop inherited vars with these prefixes ("*" = all)
 	MinUptimeMs int      `json:"min_uptime_ms,omitempty"` // runs shorter than this count toward MaxRetries
 
+	// Completed marks a saved app that had finished its work, so an agent
+	// restart lists it again without running it again.
+	Completed bool `json:"completed,omitempty"`
+
 	// Lifecycle tuning
 	NoAutostart    bool `json:"no_autostart,omitempty"`
 	KillTimeoutMs  int  `json:"kill_timeout_ms,omitempty"`

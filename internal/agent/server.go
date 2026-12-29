@@ -103,13 +103,17 @@ func Run(logger zerolog.Logger) error {
 	if path := config.HomePath(); path != "" {
 		// Relaunch declared apps with the environment they last ran with; the
 		// agent's own may be a bare boot environment.
-		saved := make(map[string][]string)
+		saved := make(map[string]ipc.AppSpec)
 		if specs, err := readState(); err == nil {
 			for _, spec := range specs {
-				saved[spec.Name] = spec.BaseEnv
+				saved[spec.Name] = spec
 			}
 		}
-		_ = s.loadConfig(path, func(name string) []string { return saved[name] })
+		_ = s.loadConfig(path, func(spec *ipc.AppSpec) {
+			old := saved[spec.Name]
+			spec.BaseEnv = old.BaseEnv
+			spec.Completed = old.Completed && old.Command == spec.Command
+		})
 	}
 	// Self-healing: bring back the apps the agent was running before it last
 	// stopped/crashed, then start auto-saving on every change.
@@ -304,7 +308,7 @@ func (s *Server) dispatch(req ipc.Request) ipc.Response {
 		if req.ConfigPath == "" {
 			return ipc.Response{Error: "no config file found"}
 		}
-		if err := s.loadConfig(req.ConfigPath, func(string) []string { return req.Env }); err != nil {
+		if err := s.loadConfig(req.ConfigPath, func(spec *ipc.AppSpec) { spec.BaseEnv = req.Env }); err != nil {
 			return ipc.Response{Error: err.Error()}
 		}
 		return ipc.Response{OK: true, Apps: s.mgr.Status()}
@@ -314,9 +318,9 @@ func (s *Server) dispatch(req ipc.Request) ipc.Response {
 	}
 }
 
-// loadConfig parses, validates and reconciles the config at path. baseEnv
-// supplies the environment each launched app inherits (nil: the agent's).
-func (s *Server) loadConfig(path string, baseEnv func(name string) []string) error {
+// loadConfig parses, validates and reconciles the config at path. prepare
+// fills in what the file does not say, such as the environment to inherit.
+func (s *Server) loadConfig(path string, prepare func(*ipc.AppSpec)) error {
 	cfg, err := config.Load(path)
 	if err != nil {
 		s.logger.Warn().Err(err).Str("path", path).Msg("config load failed")
@@ -347,7 +351,7 @@ func (s *Server) loadConfig(path string, baseEnv func(name string) []string) err
 	}
 	specs := cfg.Specs()
 	for i := range specs {
-		specs[i].BaseEnv = baseEnv(specs[i].Name)
+		prepare(&specs[i])
 	}
 	if err := s.mgr.Reconcile(specs); err != nil {
 		s.logger.Error().Err(err).Msg("reconcile reported errors")

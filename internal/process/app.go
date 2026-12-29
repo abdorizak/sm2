@@ -26,6 +26,7 @@ const (
 	StateRunning    = "RUNNING"
 	StateStopped    = "STOPPED"
 	StateFailed     = "FAILED"
+	StateCompleted  = "COMPLETED" // finished successfully; not restarted by policy
 	StateRestarting = "RESTARTING"
 )
 
@@ -75,6 +76,7 @@ type app struct {
 	logger zerolog.Logger
 	sink   events.Sink
 	procs  *procTable
+	saved  func() // called, without locks, when a run ends or begins on its own
 
 	// opMu serializes start/stop/restart so overlapping operations cannot each
 	// launch a process. Acquire it before mu.
@@ -98,7 +100,7 @@ type app struct {
 	closeOnce sync.Once
 }
 
-func newApp(spec ipc.AppSpec, logger zerolog.Logger, sink events.Sink, procs *procTable) *app {
+func newApp(spec ipc.AppSpec, logger zerolog.Logger, sink events.Sink, procs *procTable, saved func()) *app {
 	if sink == nil {
 		sink = events.Noop{}
 	}
@@ -106,13 +108,19 @@ func newApp(spec ipc.AppSpec, logger zerolog.Logger, sink events.Sink, procs *pr
 	// spec, which stays immutable and safe to read without the lock.
 	baseEnv := spec.BaseEnv
 	spec.BaseEnv = nil
+	state := StateStopped
+	if spec.Completed {
+		state = StateCompleted
+		spec.Completed = false
+	}
 	a := &app{
 		spec:    spec,
 		baseEnv: baseEnv,
 		logger:  logger.With().Str("app", spec.Name).Logger(),
 		sink:    sink,
 		procs:   procs,
-		state:   StateStopped,
+		state:   state,
+		saved:   saved,
 		quit:    make(chan struct{}),
 	}
 	a.startMonitors()
@@ -318,6 +326,18 @@ func (a *app) onExit(cmd *exec.Cmd, werr error) {
 		return
 	}
 
+	// A clean exit is success, unless the app was meant to run forever and
+	// used up its retries.
+	if werr == nil && a.spec.Restart != "always" {
+		took := time.Since(a.startedAt)
+		a.state = StateCompleted
+		a.mu.Unlock()
+		a.logger.Info().Dur("took", took).Msg("completed")
+		a.saved()
+		a.emit(events.AppCompleted, "finished in "+shortDuration(took))
+		return
+	}
+
 	a.state = StateFailed
 	a.mu.Unlock()
 	a.logger.Error().Err(werr).Msg("exited; not restarting")
@@ -326,7 +346,7 @@ func (a *app) onExit(cmd *exec.Cmd, werr error) {
 
 func exitMessage(werr error) string {
 	if werr == nil {
-		return "exited cleanly"
+		return "exited cleanly, but kept exiting until its retries ran out"
 	}
 	return werr.Error()
 }
@@ -431,11 +451,42 @@ func (a *app) restartOp(reset bool, reason string) error {
 	return err
 }
 
-// triggerRestart is used by the monitors (memory/watch/cron); it only acts on
+// scheduledRun is called when the cron schedule matches. It restarts a running
+// app, and starts one that has finished, failed or not run yet
+// (--no-autostart). An app the user stopped stays stopped.
+func (a *app) scheduledRun() {
+	a.opMu.Lock()
+	defer a.opMu.Unlock()
+	if a.running() {
+		a.triggerRestartOp("cron schedule")
+		return
+	}
+	a.mu.Lock()
+	if a.stopping {
+		a.mu.Unlock()
+		return
+	}
+	a.restarts, a.unstable = 0, 0 // each run gets its full retry budget
+	err := a.launchLocked()
+	a.mu.Unlock()
+	a.saved()
+	// No "started" event: the run reports its own outcome when it ends.
+	if err != nil {
+		a.logger.Error().Err(err).Msg("scheduled run failed to start")
+		a.emit(events.AppCrashed, "scheduled run failed to start: "+err.Error())
+	}
+}
+
+// triggerRestart is used by the monitors (memory/watch/health); it only acts on
 // a running app and counts the restart without resetting the counter.
 func (a *app) triggerRestart(reason string) {
 	a.opMu.Lock()
 	defer a.opMu.Unlock()
+	a.triggerRestartOp(reason)
+}
+
+// triggerRestartOp does the work of triggerRestart. Caller must hold a.opMu.
+func (a *app) triggerRestartOp(reason string) {
 	if !a.running() {
 		return
 	}
@@ -525,12 +576,21 @@ func (a *app) running() bool {
 	}
 }
 
-// active reports whether the app should be running — true unless it was
-// deliberately stopped. Used for auto-save (a stopped app is not resurrected).
+// active reports whether the app should be remembered across agent restarts —
+// true unless it was deliberately stopped. An app registered to wait for its
+// first scheduled run counts; one that is mid-restart is not really stopped.
 func (a *app) active() bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return a.state != StateStopped
+	return a.state != StateStopped || a.restarting ||
+		(a.spec.CronRestart != "" && !a.stopping)
+}
+
+// completed reports whether the app finished its work and is not due to run.
+func (a *app) completed() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.state == StateCompleted
 }
 
 // ---- monitors ----
@@ -619,7 +679,7 @@ func (a *app) scanMtime(roots []string) time.Time {
 	return newest
 }
 
-// monitorCron restarts the app whenever the cron schedule matches.
+// monitorCron runs the app whenever the cron schedule matches.
 func (a *app) monitorCron(sched cronSchedule) {
 	for {
 		now := time.Now()
@@ -631,7 +691,7 @@ func (a *app) monitorCron(sched cronSchedule) {
 			return
 		case <-timer.C:
 			if sched.match(time.Now()) {
-				a.triggerRestart("cron schedule")
+				a.scheduledRun()
 			}
 		}
 	}
@@ -682,6 +742,7 @@ func (a *app) savedSpec() ipc.AppSpec {
 	defer a.mu.Unlock()
 	spec := a.spec
 	spec.BaseEnv = a.baseEnv
+	spec.Completed = a.state == StateCompleted
 	return spec
 }
 

@@ -512,6 +512,15 @@ var interpreters = map[string]string{
 	".pl": "perl", ".coffee": "coffee",
 }
 
+// Interpreter returns the program that runs a script file, chosen by extension,
+// or "" if the extension is not a known script type.
+func Interpreter(script string) string {
+	return interpreters[strings.ToLower(filepath.Ext(script))]
+}
+
+// Quote quotes s for use as a single word in a shell command line.
+func Quote(s string) string { return quote(s) }
+
 // command builds the shell command pm2 would have run: [interpreter
 // [interpreter_args]] script [args].
 func (c *converter) command(a map[string]any, script, cwd string) (string, []string) {
@@ -526,7 +535,7 @@ func (c *converter) command(a map[string]any, script, cwd string) (string, []str
 	interpArgs := append(list(a["interpreter_args"]), list(a["node_args"])...)
 
 	if interp == "" {
-		interp = interpreters[strings.ToLower(filepath.Ext(script))]
+		interp = Interpreter(script)
 		if strings.HasPrefix(interp, "npx ") {
 			notes = append(notes, "TypeScript: pm2 bundles ts-node; this uses `npx ts-node` (or point it at your compiled .js)")
 		}

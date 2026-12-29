@@ -96,13 +96,13 @@ func (m *Manager) Start(spec ipc.AppSpec) error {
 	} else {
 		m.nextID++
 	}
-	a := newApp(spec, m.logger, m.sink, m.procs)
+	a := newApp(spec, m.logger, m.sink, m.procs, m.changed)
 	a.id = id
 	m.apps[spec.Name] = a
 	m.mu.Unlock()
 
 	var startErr error
-	if !spec.NoAutostart {
+	if !spec.NoAutostart && !spec.Completed {
 		startErr = a.start()
 	}
 	m.changed()
@@ -288,7 +288,7 @@ func (m *Manager) Reconcile(specs []ipc.AppSpec) error {
 			} else {
 				m.logger.Info().Str("app", name).Msg("reconcile: started")
 			}
-		case !specEqual(a.spec, spec) || !a.running():
+		case !specEqual(a.spec, spec) || (!a.running() && !a.completed()):
 			a.stop()
 			a.close()
 			m.mu.Lock()
@@ -371,7 +371,7 @@ func (m *Manager) get(name string) (*app, error) {
 }
 
 // specEqual reports whether two specs describe the same managed process.
-// BaseEnv is ignored: reloading a config from a different shell must not restart
+// Completed is runtime state, and BaseEnv is ignored too: reloading a config from a different shell must not restart
 // apps whose declaration is unchanged.
 func specEqual(a, b ipc.AppSpec) bool {
 	if a.Command != b.Command || a.Dir != b.Dir || a.Namespace != b.Namespace ||

@@ -28,8 +28,9 @@ have(){ # desc  haystack  needle
 section(){ printf "\n${BOLD}» %s${OFF}\n" "$1"; }
 
 cleanup() {
-  "$SM2" kill >/dev/null 2>&1 || true
-  [ -f "$SM2_HOME/agent.pid" ] && kill "$(cat "$SM2_HOME/agent.pid")" 2>/dev/null || true
+  for h in home life cron; do
+    [ -d "$WORK/$h" ] && SM2_HOME="$WORK/$h" "$SM2" kill >/dev/null 2>&1
+  done
   rm -rf "$WORK"
 }
 trap cleanup EXIT
@@ -42,6 +43,13 @@ fi
 FOREVER='while true; do sleep 1; done'
 
 printf "${BOLD}sm2 CLI end-to-end test${OFF}\n${DIM}binary: %s\nhome:   %s${OFF}\n" "$SM2" "$SM2_HOME"
+
+# A finished script must run again on schedule. Started now, checked near the
+# end, so the up-to-a-minute wait overlaps the other checks.
+export SM2_HOME="$WORK/cron"
+"$SM2" start tickjob --cron-restart "* * * * *" --cmd "echo run >> '$WORK/cron.runs'" >/dev/null
+"$SM2" start waitjob --no-autostart --cron-restart "* * * * *" --cmd "echo run >> '$WORK/wait.runs'" >/dev/null
+export SM2_HOME="$WORK/home"
 
 section "version & ping"
 have "version prints the command name" "$($SM2 version)" "sm2"
@@ -234,8 +242,8 @@ export SM2_HOME="$WORK/life"
 alive() { kill -0 "$1" 2>/dev/null; }
 for _ in 1 2 3 4 5 6; do "$SM2" ping >/dev/null 2>&1 & done; wait
 sleep 2
-N="$(pgrep -f "$SM2 agent" | while read -r p; do
-  [ "$p" = "$(cat "$MAIN_HOME/agent.pid" 2>/dev/null)" ] || echo "$p"; done | wc -l | tr -d ' ')"
+OTHERS="$(for h in "$MAIN_HOME" "$WORK/cron"; do echo "$(cat "$h/agent.pid" 2>/dev/null)"; done)"
+N="$(pgrep -f "$SM2 agent" | grep -vxF -- "$OTHERS" | wc -l | tr -d ' ')"
 if [ "$N" = 1 ]; then ok "simultaneous commands start one agent"; else no "expected 1 agent, got $N"; fi
 
 $SM2 start crashy --cmd "echo \$\$ >> '$WORK/crashy.pids'; exec sleep 1000" >/dev/null
@@ -268,6 +276,36 @@ sleep 0.5
 have "directory is relative to the config file" "$(cat "$SM2_HOME/logs/local.stdout.log")" "cfgproj/sub"
 $SM2 kill >/dev/null
 export SM2_HOME="$MAIN_HOME"
+
+section "script files"
+mkdir -p "$WORK/scripts"
+printf 'echo "args:$#:$1:$2"\n' > "$WORK/scripts/hello.sh"
+printf '#!/bin/sh\necho direct\nexec sleep 1000\n' > "$WORK/scripts/runme"; chmod +x "$WORK/scripts/runme"
+echo 'module.exports = {}' > "$WORK/scripts/ecosystem.config.js"
+cd "$WORK/scripts"
+have "start <file> names the app after it" "$($SM2 start hello.sh -- --full 'a b')" 'started "hello"'
+have "--name overrides the name" "$($SM2 start ./runme --name direct)" 'started "direct"'
+have "--interpreter is honored" "$($SM2 start hello.sh --name viash --interpreter sh)" 'started "viash"'
+sleep 1
+have "arguments reach the script intact" "$($SM2 logs hello)" "args:2:--full:a b"
+have "a finished script is COMPLETED" "$($SM2 status | grep hello)" "COMPLETED"
+have "executable without extension runs" "$($SM2 logs direct)" "direct"
+have "ecosystem file points to import" "$($SM2 start ecosystem.config.js 2>&1)" "sm2 import"
+have "missing script is an error" "$($SM2 start nope.js 2>&1)" "not found"
+have "bad cron is rejected" "$($SM2 start hello.sh --name badcron --cron-restart nope 2>&1)" "--cron-restart"
+$SM2 kill >/dev/null; $SM2 ping >/dev/null; sleep 1
+have "finished script stays listed after an agent restart" "$($SM2 status | grep hello)" "COMPLETED"
+if [ "$(grep -c args "$SM2_HOME/logs/hello.stdout.log")" = 1 ]; then ok "and is not run again"; else no "finished script ran again on agent restart"; fi
+for a in hello direct viash; do $SM2 delete $a >/dev/null; done
+cd - >/dev/null
+
+section "scheduled scripts"
+for _ in $(seq 70); do
+  [ "$(cat "$WORK/cron.runs" 2>/dev/null | wc -l)" -ge 2 ] && [ -s "$WORK/wait.runs" ] && break; sleep 1
+done
+if [ "$(wc -l < "$WORK/cron.runs")" -ge 2 ]; then ok "finished script ran again on schedule"; else no "cron did not rerun a finished script"; fi
+if [ -s "$WORK/wait.runs" ]; then ok "--no-autostart script first ran on schedule"; else no "waiting script never ran"; fi
+SM2_HOME="$WORK/cron" "$SM2" kill >/dev/null
 
 section "save / resurrect (survives agent kill)"
 $SM2 save >/dev/null

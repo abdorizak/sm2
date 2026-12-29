@@ -11,6 +11,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/abdorizak/sm2/internal/ipc"
+	"github.com/abdorizak/sm2/internal/process"
 )
 
 func newStartCmd() *cobra.Command {
@@ -39,27 +40,27 @@ func newStartCmd() *cobra.Command {
 		healthEvery   time.Duration
 		healthTimeout time.Duration
 		healthRetries int
+		name          string
+		interpreter   string
 	)
 
 	cmd := &cobra.Command{
-		Use:   "start <name> [-- <command> [args...]]",
+		Use:   "start <name> -- <command> [args...] | start <script file> [-- args...]",
 		Short: "Start and supervise an application",
 		Args:  cobra.MinimumNArgs(1),
 		Example: "  sm2 start web -- npm run start\n" +
+			"  sm2 start app.js                       # a script file: runs it with node\n" +
+			"  sm2 start worker.py --name jobs -- --queue high\n" +
 			"  sm2 start api --restart always -- ./api --port 8080\n" +
 			"  sm2 start dash -i 2 -- yarn start\n" +
 			"  sm2 start api --env-file /etc/api/.env -- ./api\n" +
 			"  sm2 start api --health http://127.0.0.1:8080/health -- ./api\n" +
 			"  sm2 start job --cmd \"./job && echo done\"   # --cmd for shell one-liners",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			// The command is passed positionally after the name
-			// (`sm2 start web -- npm run start`); --cmd is an optional escape
-			// hatch for shell one-liners with pipes or &&.
-			if command == "" && len(args) > 1 {
-				command = strings.Join(args[1:], " ")
-			}
-			if command == "" {
-				return fmt.Errorf("provide a command: 'sm2 start <name> -- <cmd> [args]' or --cmd \"<cmd>\"")
+			if cronRestart != "" {
+				if _, err := process.ParseCron(cronRestart); err != nil {
+					return fmt.Errorf("--cron-restart: %w", err)
+				}
 			}
 			env, err := parseEnv(envFlags)
 			if err != nil {
@@ -78,6 +79,19 @@ func newStartCmd() *cobra.Command {
 			} else if !filepath.IsAbs(workdir) {
 				if abs, err := filepath.Abs(workdir); err == nil {
 					workdir = abs
+				}
+			}
+
+			// --cmd is an escape hatch for shell one-liners with pipes or &&;
+			// otherwise the command comes from the positional arguments.
+			target := startTarget{name: args[0], command: command}
+			if name != "" {
+				target.name = name
+			}
+			if command == "" {
+				target, err = resolveTarget(args, name, interpreter, workdir)
+				if err != nil {
+					return err
 				}
 			}
 
@@ -120,7 +134,7 @@ func newStartCmd() *cobra.Command {
 			}
 
 			base := ipc.AppSpec{
-				Command:        command,
+				Command:        target.command,
 				Dir:            workdir,
 				Namespace:      namespace,
 				Env:            env,
@@ -148,7 +162,7 @@ func newStartCmd() *cobra.Command {
 			if instances < 1 {
 				instances = 1
 			}
-			names := instanceNames(args[0], instances)
+			names := instanceNames(target.name, instances)
 			for i, name := range names {
 				spec := base
 				spec.Name = name
@@ -168,6 +182,8 @@ func newStartCmd() *cobra.Command {
 
 	f := cmd.Flags()
 	f.StringVar(&command, "cmd", "", "shell command to run (optional; prefer passing the command after --)")
+	f.StringVar(&name, "name", "", "app name (default: the first argument, or the script's file name)")
+	f.StringVar(&interpreter, "interpreter", "", "program that runs the script file (default: by extension; \"none\" runs it directly)")
 	f.StringVar(&dir, "dir", "", "working directory (default: current directory)")
 	f.StringVar(&cwd, "cwd", "", "working directory (alias of --dir)")
 	f.StringArrayVarP(&envFlags, "env", "e", nil, "environment variable KEY=VALUE (repeatable)")
@@ -184,7 +200,7 @@ func newStartCmd() *cobra.Command {
 	f.StringVar(&maxMemory, "max-memory-restart", "", "restart if memory exceeds this (e.g. 150M, 1G)")
 	f.BoolVar(&watch, "watch", false, "restart when files change")
 	f.StringArrayVar(&ignoreWatch, "ignore-watch", nil, "path fragment to ignore when watching (repeatable)")
-	f.StringVar(&cronRestart, "cron-restart", "", "restart on a cron schedule (5-field, e.g. \"0 3 * * *\")")
+	f.StringVar(&cronRestart, "cron-restart", "", "run on a cron schedule: restarts the app, or runs it again if it finished (5-field, e.g. \"0 3 * * *\")")
 	f.DurationVar(&minUptime, "min-uptime", 0, "with --max-retries, only runs shorter than this count as failures (e.g. 10s)")
 	f.StringArrayVar(&envFiles, "env-file", nil, "load variables from a .env file (repeatable; re-read on every restart)")
 	f.StringVar(&health, "health", "", "health check: http(s)://URL, tcp://host:port, or a shell command")

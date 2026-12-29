@@ -44,6 +44,8 @@ func colorState(state string) string {
 	switch state {
 	case "RUNNING":
 		return green(state)
+	case "COMPLETED":
+		return cyan(state)
 	case "FAILED":
 		return red(state)
 	case "STARTING", "RESTARTING":

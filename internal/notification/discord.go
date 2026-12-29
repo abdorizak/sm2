@@ -264,6 +264,8 @@ func icon(t events.Type) string {
 		return "✅"
 	case events.AppStopped:
 		return "🛑"
+	case events.AppCompleted:
+		return "🏁"
 	case events.AppCrashed:
 		return "❌"
 	case events.AppRestarted:
@@ -288,6 +290,8 @@ func colorFor(t events.Type) int {
 		return 0x57F287 // green
 	case events.AppRestarted:
 		return 0xFEE75C // yellow
+	case events.AppCompleted:
+		return 0x57F287 // green
 	case events.AppStopped:
 		return 0x99AAB5 // grey
 	case events.AppCrashed:
@@ -311,6 +315,8 @@ func humanType(t events.Type) string {
 		return "started"
 	case events.AppStopped:
 		return "stopped"
+	case events.AppCompleted:
+		return "completed"
 	case events.AppCrashed:
 		return "crashed"
 	case events.AppRestarted:
