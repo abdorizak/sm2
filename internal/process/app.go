@@ -532,8 +532,21 @@ func (a *app) signal(sig syscall.Signal) error {
 	return syscall.Kill(-pid, sig)
 }
 
+// status returns the app's snapshot including its resource use.
 func (a *app) status() ipc.AppStatus {
+	st := a.snapshot()
+	// Sampled outside the lock; ps can take tens of ms.
+	if st.State == StateRunning && st.PID > 0 {
+		st.CPUPercent, st.MemoryBytes = sampleResources(st.PID)
+	}
+	return st
+}
+
+// snapshot returns the app's status without resource use, which costs a ps
+// call; callers reporting on many apps sample once and fill it in themselves.
+func (a *app) snapshot() ipc.AppStatus {
 	a.mu.Lock()
+	defer a.mu.Unlock()
 	st := ipc.AppStatus{
 		ID:        a.id,
 		Name:      a.spec.Name,
@@ -547,17 +560,7 @@ func (a *app) status() ipc.AppStatus {
 	}
 	if a.state == StateRunning {
 		st.Health, st.HealthError = a.health, a.healthErr
-	}
-	if a.state == StateRunning {
 		st.Uptime = shortDuration(time.Since(a.startedAt))
-	}
-	pid := a.pid
-	running := a.state == StateRunning
-	a.mu.Unlock()
-
-	// Sample resource usage outside the lock; ps can take tens of ms.
-	if running && pid > 0 {
-		st.CPUPercent, st.MemoryBytes = sampleResources(pid)
 	}
 	return st
 }

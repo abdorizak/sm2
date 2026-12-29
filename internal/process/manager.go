@@ -205,11 +205,30 @@ func (m *Manager) Describe(name string) (*ipc.AppDetail, error) {
 // Status returns a snapshot of every managed app, sorted by name.
 func (m *Manager) Status() []ipc.AppStatus {
 	m.mu.Lock()
-	out := make([]ipc.AppStatus, 0, len(m.apps))
+	apps := make([]*app, 0, len(m.apps))
 	for _, a := range m.apps {
-		out = append(out, a.status())
+		apps = append(apps, a)
 	}
 	m.mu.Unlock()
+
+	// One ps call covers every app, and it runs without the manager lock so a
+	// status request never holds up starting, stopping or saving.
+	out := make([]ipc.AppStatus, 0, len(apps))
+	var groups map[int]usage
+	for _, a := range apps {
+		st := a.snapshot()
+		if st.State == StateRunning && st.PID > 0 {
+			if groups == nil {
+				groups = sampleGroups()
+				if groups == nil {
+					groups = map[int]usage{}
+				}
+			}
+			u := groups[st.PID]
+			st.CPUPercent, st.MemoryBytes = u.cpu, u.rss
+		}
+		out = append(out, st)
+	}
 
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out
