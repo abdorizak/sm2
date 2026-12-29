@@ -5,8 +5,10 @@ package notification
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"strconv"
 	"sync"
@@ -156,7 +158,7 @@ func (d *Discord) post(webhook string, payload []byte) error {
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
 		resp, err := d.client.Post(webhook, "application/json", bytes.NewReader(payload))
 		if err != nil {
-			lastErr = err
+			lastErr = withoutURL(err)
 			if attempt < maxAttempts {
 				time.Sleep(backoff(attempt))
 				continue
@@ -190,6 +192,16 @@ func (d *Discord) post(webhook string, payload []byte) error {
 		}
 	}
 	return lastErr
+}
+
+// withoutURL drops the request URL from an HTTP client error. The webhook URL
+// carries its token, and these errors end up in the agent log and CLI output.
+func withoutURL(err error) error {
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		return fmt.Errorf("%s webhook: %w", ue.Op, ue.Err)
+	}
+	return err
 }
 
 // retryAfter reads Discord's Retry-After header (seconds, may be fractional).
