@@ -26,6 +26,10 @@ import (
 	"github.com/abdorizak/sm2/internal/process"
 )
 
+// requestTimeout bounds how long a connected client may take to send its
+// request. Handling the request (e.g. stopping apps) is not limited by it.
+const requestTimeout = 10 * time.Second
+
 // Server is the agent daemon.
 type Server struct {
 	logger   zerolog.Logger
@@ -170,6 +174,9 @@ func Run(logger zerolog.Logger) error {
 func (s *Server) handle(conn net.Conn) {
 	defer conn.Close()
 
+	// The CLI sends its request at once. Without a deadline a client that
+	// connects and says nothing would hold this goroutine for ever.
+	_ = conn.SetReadDeadline(time.Now().Add(requestTimeout))
 	var req ipc.Request
 	if err := json.NewDecoder(conn).Decode(&req); err != nil {
 		s.reply(conn, ipc.Response{Error: "bad request: " + err.Error()})
