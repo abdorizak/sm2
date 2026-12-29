@@ -29,6 +29,10 @@ type cronSchedule struct {
 	dom   uint64
 	month uint64
 	dow   uint64
+	// domAny / dowAny record a day field that starts with "*". When both day
+	// fields are restricted, a day matching either one runs (see match).
+	domAny bool
+	dowAny bool
 }
 
 // parseCron parses a standard 5-field cron expression. Each field supports
@@ -56,16 +60,24 @@ func parseCron(expr string) (cronSchedule, error) {
 	if s.dow, err = parseCronField(fields[4], 0, 6); err != nil {
 		return s, fmt.Errorf("day-of-week: %w", err)
 	}
+	s.domAny = strings.HasPrefix(fields[2], "*")
+	s.dowAny = strings.HasPrefix(fields[4], "*")
 	return s, nil
 }
 
-// match reports whether t falls on the schedule (minute resolution).
+// match reports whether t falls on the schedule (minute resolution). As in
+// standard cron, when day-of-month and day-of-week are both restricted the day
+// matches if either does: "0 0 1 * 1" runs on the 1st and on every Monday.
 func (s cronSchedule) match(t time.Time) bool {
+	dom, dow := bitSet(s.dom, t.Day()), bitSet(s.dow, int(t.Weekday()))
+	day := dom && dow
+	if !s.domAny && !s.dowAny {
+		day = dom || dow
+	}
 	return bitSet(s.min, t.Minute()) &&
 		bitSet(s.hour, t.Hour()) &&
-		bitSet(s.dom, t.Day()) &&
 		bitSet(s.month, int(t.Month())) &&
-		bitSet(s.dow, int(t.Weekday()))
+		day
 }
 
 func bitSet(mask uint64, n int) bool {
